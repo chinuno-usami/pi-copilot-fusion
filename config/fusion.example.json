@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "defaults": {
+    "roles": {
+      "classifier": [
+        {
+          "provider": "model-router",
+          "id": "jev-1.13"
+        }
+      ],
+      "judge": [
+        {
+          "provider": "aiclient2api-claude-kiro",
+          "id": "gpt-5.6-luna",
+          "thinkingLevel": "low"
+        },
+        {
+          "provider": "github-copilot",
+          "id": "gpt-6-luna",
+          "thinkingLevel": "low"
+        }
+      ]
+    }
+  },
+  "tiers": {
+    "standard": {
+      "patterns": [
+        "single",
+        "cascade"
+      ],
+      "maxEscalation": "root_workhorse",
+      "roles": {
+        "drafter": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-haiku-4-5",
+            "thinkingLevel": "low"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "mai-code-2-flash",
+            "thinkingLevel": "low"
+          }
+        ],
+        "root_workhorse": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-sonnet-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-haiku-5.5"
+          }
+        ],
+        "root_heavy": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-sonnet-5.5"
+          }
+        ],
+        "critics": []
+      }
+    },
+    "high": {
+      "patterns": [
+        "single",
+        "cascade",
+        "critique"
+      ],
+      "maxEscalation": "root_heavy",
+      "roles": {
+        "drafter": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-haiku-4-5",
+            "thinkingLevel": "low"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-haiku-5.5",
+            "thinkingLevel": "low"
+          }
+        ],
+        "root_workhorse": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-sonnet-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-sonnet-5.5"
+          }
+        ],
+        "root_heavy": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-opus-5.5"
+          }
+        ],
+        "critics": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "gpt-5.6-sol",
+            "thinkingLevel": "medium"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gemini-4-neon"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gpt-6.1-sol",
+            "thinkingLevel": "medium"
+          }
+        ]
+      }
+    },
+    "max": {
+      "patterns": [
+        "single",
+        "cascade",
+        "critique"
+      ],
+      "maxEscalation": "root_heavy",
+      "roles": {
+        "drafter": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-sonnet-5-5",
+            "thinkingLevel": "medium"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-sonnet-5.5",
+            "thinkingLevel": "medium"
+          }
+        ],
+        "root_workhorse": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-opus-5.5"
+          }
+        ],
+        "root_heavy": [
+          {
+            "provider": "github-copilot",
+            "id": "claude-fable-5"
+          },
+          {
+            "provider": "cursor",
+            "id": "claude-fable-5-2"
+          },
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          }
+        ],
+        "critics": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "gpt-5.6-sol",
+            "thinkingLevel": "high"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gemini-4-argon"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gpt-6.2-sol",
+            "thinkingLevel": "high"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "kimi-k3",
+            "family": "moonshot"
+          }
+        ]
+      }
+    }
+  },
+  "critique": {
+    "maxCritics": 2
+  }
+}

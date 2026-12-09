@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+
+# local-only / private
+Copilot Fusion本地复刻.json
+.pi/
+GVS_GOAL.md
+scripts/gvs/

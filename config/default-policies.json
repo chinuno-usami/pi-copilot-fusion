@@ -1,0 +1,242 @@
+{
+  "version": 1,
+  "defaults": {
+    "roles": {
+      "classifier": [
+        {
+          "provider": "model-router",
+          "id": "jev-1.13"
+        }
+      ],
+      "judge": [
+        {
+          "provider": "aiclient2api-claude-kiro",
+          "id": "gpt-5.6-luna",
+          "thinkingLevel": "low"
+        },
+        {
+          "provider": "github-copilot",
+          "id": "gpt-6-luna",
+          "thinkingLevel": "low"
+        }
+      ]
+    }
+  },
+  "tiers": {
+    "standard": {
+      "patterns": ["single", "cascade"],
+      "maxEscalation": "root_workhorse",
+      "autoCritique": {
+        "enabled": false
+      },
+      "roles": {
+        "drafter": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-haiku-4-5",
+            "thinkingLevel": "low"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "mai-code-2-flash",
+            "thinkingLevel": "low"
+          }
+        ],
+        "root_workhorse": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-sonnet-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-haiku-5.5"
+          }
+        ],
+        "root_heavy": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-sonnet-5.5"
+          }
+        ],
+        "critics": []
+      }
+    },
+    "high": {
+      "patterns": ["single", "cascade", "critique"],
+      "maxEscalation": "root_heavy",
+      "autoCritique": {
+        "enabled": true,
+        "intents": ["architecture", "multi_file"],
+        "onConsecutiveFailures": 2
+      },
+      "roles": {
+        "drafter": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-haiku-4-5",
+            "thinkingLevel": "low"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-haiku-5.5",
+            "thinkingLevel": "low"
+          }
+        ],
+        "root_workhorse": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-sonnet-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-sonnet-5.5"
+          }
+        ],
+        "root_heavy": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-opus-5.5"
+          }
+        ],
+        "critics": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "gpt-5.6-sol",
+            "thinkingLevel": "medium"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gemini-4-neon"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gpt-6.1-sol",
+            "thinkingLevel": "medium"
+          }
+        ]
+      }
+    },
+    "max": {
+      "patterns": ["single", "cascade", "critique"],
+      "maxEscalation": "root_heavy",
+      "autoCritique": {
+        "enabled": true,
+        "intents": ["multi_file", "architecture", "debug"]
+      },
+      "roles": {
+        "drafter": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-sonnet-5-5",
+            "thinkingLevel": "medium"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-sonnet-5.5",
+            "thinkingLevel": "medium"
+          }
+        ],
+        "root_workhorse": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "claude-opus-5.5"
+          }
+        ],
+        "root_heavy": [
+          {
+            "provider": "github-copilot",
+            "id": "claude-fable-5"
+          },
+          {
+            "provider": "cursor",
+            "id": "claude-fable-5-2"
+          },
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "claude-opus-5-5"
+          }
+        ],
+        "critics": [
+          {
+            "provider": "aiclient2api-claude-kiro",
+            "id": "gpt-5.6-sol",
+            "thinkingLevel": "high"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gemini-4-argon"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "gpt-6.2-sol",
+            "thinkingLevel": "high"
+          },
+          {
+            "provider": "github-copilot",
+            "id": "kimi-k3",
+            "family": "moonshot"
+          }
+        ]
+      }
+    }
+  },
+  "classifier": {
+    "timeoutMs": 4000
+  },
+  "cascade": {
+    "maxContextTokens": 40000
+  },
+  "judge": {
+    "passProbability": 0.6,
+    "tools": ["edit", "write"],
+    "bashMutatingPatterns": [
+      "rm\\s",
+      "git\\s+(push|reset|checkout)",
+      ">\\s*\\S",
+      "mv\\s",
+      "sed\\s+-i"
+    ],
+    "contextLines": 30,
+    "maxFieldBytes": 8192,
+    "maxTotalBytes": 24576,
+    "timeoutMs": 8000
+  },
+  "critique": {
+    "maxCritics": 2,
+    "timeoutMs": 20000,
+    "maxInputBytes": 32768,
+    "maxFeedbackChars": 2000
+  },
+  "cache": {
+    "defaultTtlSeconds": 300
+  },
+  "decisionTable": [
+    { "tier": "standard", "intent": "chat", "pattern": "single", "allowEscalation": false },
+    { "tier": "standard", "intent": "edit", "pattern": "cascade", "allowEscalation": true },
+    { "tier": "standard", "intent": "multi_file", "pattern": "cascade", "allowEscalation": true },
+    { "tier": "standard", "intent": "architecture", "pattern": "cascade", "allowEscalation": true },
+    { "tier": "standard", "intent": "debug", "pattern": "cascade", "allowEscalation": true },
+    { "tier": "high", "intent": "chat", "pattern": "single", "allowEscalation": false },
+    { "tier": "high", "intent": "edit", "pattern": "cascade", "allowEscalation": true },
+    { "tier": "high", "intent": "multi_file", "pattern": "critique", "allowEscalation": true },
+    { "tier": "high", "intent": "architecture", "pattern": "critique", "allowEscalation": true },
+    { "tier": "high", "intent": "debug", "pattern": "critique", "allowEscalation": true },
+    { "tier": "max", "intent": "chat", "pattern": "single", "allowEscalation": false },
+    { "tier": "max", "intent": "edit", "pattern": "cascade", "allowEscalation": true },
+    { "tier": "max", "intent": "multi_file", "pattern": "critique", "allowEscalation": true },
+    { "tier": "max", "intent": "architecture", "pattern": "critique", "allowEscalation": true },
+    { "tier": "max", "intent": "debug", "pattern": "critique", "allowEscalation": true }
+  ]
+}
