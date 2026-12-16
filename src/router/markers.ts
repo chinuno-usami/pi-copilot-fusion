@@ -22,6 +22,35 @@ export type FusionEscalateData = {
 	reason: string;
 };
 
+/** Custom entry written by route() on each classified user turn (F11). */
+export const FUSION_DECISION_CUSTOM_TYPE = "fusion-decision";
+
+/** Custom entry recording a failed candidate attempt (F5 cooling derivation). */
+export const FUSION_RETRY_CUSTOM_TYPE = "fusion-retry";
+
+export type FusionDecisionData = {
+	turnKey: string;
+	intent: string;
+	verifiable: boolean;
+	confidence?: number;
+	pattern: string;
+	root?: { provider: string; id: string };
+	drafter?: { provider: string; id: string };
+	contextTokens: number;
+	cacheHot: boolean;
+	escalate: boolean;
+	critique: boolean;
+	classifierElapsedMs?: number;
+	source?: string;
+};
+
+export type FusionRetryData = {
+	provider: string;
+	id: string;
+	failedAtMs: number;
+	errorKind?: string;
+};
+
 export function messageText(message: Message): string {
 	const content = "content" in message ? message.content : "";
 	if (typeof content === "string") return content;

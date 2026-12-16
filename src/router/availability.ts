@@ -1,6 +1,11 @@
 import type { AnyModel, Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { getRoleCandidates, getRoleSource, type RoleSourceLayer } from "../config/load.ts";
+import {
+	FUSION_RETRY_CUSTOM_TYPE,
+	type FusionRetryData,
+} from "./markers.ts";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type {
 	FusionConfig,
 	FusionRoles,
@@ -149,6 +154,58 @@ function pickModel(role: FusionRoles, candidate: ModelCandidate, lookup: Availab
 }
 
 /**
+ * Candidate keys currently in cooldown, derived from branch fusion-retry records (F5).
+ * Only *consecutive* failures within the cooldown window count: a successful
+ * assistant message from the same candidate (stopReason != "error") resets
+ * its streak. Assistant error messages are ignored here — the matching
+ * fusion-retry record already accounts for that failure (no double count).
+ */
+export function cooledCandidateKeys(
+	branch: readonly SessionEntry[] | undefined,
+	cooldownMs: number,
+	nowMs: number,
+	failureThreshold = 2,
+): Set<string> {
+	const cooled = new Set<string>();
+	if (!branch || cooldownMs <= 0) return cooled;
+	const streaks = new Map<string, number>();
+	const threshold = Math.max(1, failureThreshold);
+	for (const entry of branch) {
+		if (entry.type === "custom" && entry.customType === FUSION_RETRY_CUSTOM_TYPE) {
+			const data = entry.data as FusionRetryData | undefined;
+			if (!data?.provider || !data?.id) continue;
+			const failedAtMs = typeof data.failedAtMs === "number" ? data.failedAtMs : Date.parse(entry.timestamp as string);
+			const key = `${data.provider}/${data.id}`;
+			// Expired failures (earlier than the window) break/reset the streak.
+			if (!Number.isFinite(failedAtMs) || nowMs - failedAtMs > cooldownMs) {
+				streaks.set(key, 0);
+				continue;
+			}
+			streaks.set(key, (streaks.get(key) ?? 0) + 1);
+			continue;
+		}
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			const message = entry.message as { provider?: unknown; model?: unknown; stopReason?: unknown };
+			if (typeof message.provider !== "string" || typeof message.model !== "string") continue;
+			if (message.stopReason === "error") continue;
+			streaks.set(`${message.provider}/${message.model}`, 0);
+		}
+	}
+	for (const [key, count] of streaks) {
+		if (count >= threshold) cooled.add(key);
+	}
+	return cooled;
+}
+
+export type ResolveRoleOptions = {
+	skipKeys?: ReadonlySet<string>;
+	branch?: readonly SessionEntry[];
+	nowMs?: number;
+	cooldownMs?: number;
+	failureThreshold?: number;
+};
+
+/**
  * Resolve the first available candidate for a role (tier → defaults),
  * with type filtering. Does not apply cross-role degradation.
  */
@@ -157,14 +214,28 @@ export async function resolveRole(
 	tier: FusionTier,
 	role: FusionRoles,
 	lookup: AvailabilityLookup,
+	options?: ResolveRoleOptions,
 ): Promise<RoleResolution> {
 	const source = getRoleSource(config, tier, role);
 	const raw = getRoleCandidates(config, tier, role);
+	const cooled =
+		options?.branch && options?.cooldownMs !== undefined
+			? cooledCandidateKeys(options.branch, options.cooldownMs, options.nowMs ?? Date.now(), options.failureThreshold)
+			: new Set<string>();
+	const skipKeys = new Set<string>([...(options?.skipKeys ?? []), ...cooled]);
 	const skipped: AvailabilityWarning[] = [];
 	const typed = filterCandidatesByType(role, raw, lookup, skipped);
 	const available = await availableKeys(role, lookup);
 
 	for (const candidate of typed) {
+		if (skipKeys.has(keyOf(candidate))) {
+			skipped.push({
+				role,
+				candidate,
+				message: `${keyOf(candidate)} skipped for ${role}: in cooldown or excluded after failure`,
+			});
+			continue;
+		}
 		if (!available.has(keyOf(candidate))) {
 			skipped.push({
 				role,
@@ -206,16 +277,34 @@ export async function resolveRole(
  * Resolve root for routing with SPEC §5.1 degradation:
  * root_workhorse → root_heavy → previous → throw.
  */
+/**
+ * Resolve with cooldown options; if every candidate is cooled/skipped, retry
+ * without them so a sole cooled candidate can still serve (cooldown prefers
+ * a healthy alternative, it never leaves routing with no model).
+ */
+async function resolveRoleWithCooldownFallback(
+	config: FusionConfig,
+	tier: FusionTier,
+	role: FusionRoles,
+	lookup: AvailabilityLookup,
+	options?: ResolveRoleOptions,
+): Promise<RoleResolution> {
+	const first = await resolveRole(config, tier, role, lookup, options);
+	if (first.ok || !options?.branch) return first;
+	return resolveRole(config, tier, role, lookup);
+}
+
 export async function resolveRootModel(
 	config: FusionConfig,
 	tier: FusionTier,
 	lookup: AvailabilityLookup,
 	previous?: ModelCandidate | null,
+	options?: ResolveRoleOptions,
 ): Promise<ResolvedCandidate> {
-	const workhorse = await resolveRole(config, tier, "root_workhorse", lookup);
+	const workhorse = await resolveRoleWithCooldownFallback(config, tier, "root_workhorse", lookup, options);
 	if (workhorse.ok) return workhorse.resolved;
 
-	const heavy = await resolveRole(config, tier, "root_heavy", lookup);
+	const heavy = await resolveRoleWithCooldownFallback(config, tier, "root_heavy", lookup, options);
 	if (heavy.ok) return heavy.resolved;
 
 	if (previous) {
@@ -241,16 +330,19 @@ export async function resolveEscalationTarget(
 	config: FusionConfig,
 	tier: FusionTier,
 	lookup: AvailabilityLookup,
+	allowEscalation?: boolean,
+	options?: ResolveRoleOptions,
 ): Promise<ResolvedCandidate | undefined> {
-	const max = config.tiers[tier].maxEscalation;
+	// F3: allowEscalation=false caps the target at root_workhorse (and tier max below).
+	const max = allowEscalation === false ? "root_workhorse" : config.tiers[tier].maxEscalation;
 	if (max === "root_heavy") {
-		const heavy = await resolveRole(config, tier, "root_heavy", lookup);
+		const heavy = await resolveRoleWithCooldownFallback(config, tier, "root_heavy", lookup, options);
 		if (heavy.ok) return heavy.resolved;
-		const workhorse = await resolveRole(config, tier, "root_workhorse", lookup);
+		const workhorse = await resolveRoleWithCooldownFallback(config, tier, "root_workhorse", lookup, options);
 		if (workhorse.ok) return workhorse.resolved;
 		return undefined;
 	}
-	const workhorse = await resolveRole(config, tier, "root_workhorse", lookup);
+	const workhorse = await resolveRoleWithCooldownFallback(config, tier, "root_workhorse", lookup, options);
 	return workhorse.ok ? workhorse.resolved : undefined;
 }
 
@@ -303,17 +395,4 @@ export async function resolveTierCapabilities(
 	};
 }
 
-/** Infer model family for critic diversity (SPEC §4.5). */
-export function inferFamily(candidate: ModelCandidate): string {
-	if (candidate.family) return candidate.family;
-	const id = candidate.id.toLowerCase();
-	if (id.startsWith("claude-")) return "anthropic";
-	if (id.startsWith("gpt-") || /^o\d/.test(id)) return "openai";
-	if (id.startsWith("gemini-")) return "google";
-	if (id.startsWith("grok-")) return "xai";
-	if (id.startsWith("glm-")) return "zhipu";
-	if (id.startsWith("kimi-")) return "moonshot";
-	if (id.startsWith("mai-")) return "microsoft";
-	if (id.startsWith("deepseek-")) return "deepseek";
-	return candidate.provider;
-}
+export { inferFamily } from "../config/family.ts";

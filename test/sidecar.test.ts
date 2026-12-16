@@ -11,9 +11,11 @@ describe("sidecar usage accounting", () => {
 				stopReason: "stop",
 				answers: { pass: { type: "bool", probability: 0.9 } },
 			}),
-			complete: async () => {
-				throw new Error("unused");
-			},
+			streamSimple: () => ({
+				result: async () => {
+					throw new Error("unused");
+				},
+			}),
 		};
 		const result = await sidecarClassifyBool({
 			modelRegistry: registry as never,

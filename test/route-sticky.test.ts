@@ -1,3 +1,5 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -60,7 +62,7 @@ describe("route sticky single (M1b)", () => {
 	const models = [workhorse, heavy, drafter];
 
 	function configForTest(): FusionConfig {
-		const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+		const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 		return deepMerge(config, {
 			tiers: {
 				standard: {
@@ -139,10 +141,11 @@ describe("route sticky single (M1b)", () => {
 		);
 		expect(retry.model.id).toBe("claude-haiku-4-5");
 		expect(retry.thinkingLevel).toBe("low");
-		expect(retry.state).toBeUndefined();
+		// F5: first retry stays on same model but records the attempt in route()-written state.
+		expect(retry.state).toMatchObject({ retryAttempts: 1, retryKey: "kiro/claude-haiku-4-5" });
 	});
 
-	it("direct routes to cheap drafter and ignores state", async () => {
+	it("direct routes to cascade.compactionRole and ignores state", async () => {
 		const config = configForTest();
 		const route = createRoute("standard", {
 			getConfig: () => config,
@@ -155,16 +158,16 @@ describe("route sticky single (M1b)", () => {
 			}),
 			fakeCtx(),
 		);
-		expect(result.model.id).toBe("claude-haiku-4-5");
-		expect(result.thinkingLevel).toBe("low");
+		expect(result.model.id).toBe("claude-sonnet-4-5");
+		expect(result.thinkingLevel).toBe("medium");
 		expect(result.state).toBeUndefined();
 	});
 
-	it("computeVirtualLimits takes min of first available root/drafter candidates", async () => {
+	it("computeVirtualLimits takes min of first available root candidates", async () => {
 		const config = configForTest();
 		const limits = await computeVirtualLimits(config, "standard", lookup(models));
-		expect(limits.contextWindow).toBe(100_000);
-		expect(limits.maxTokens).toBe(16_000);
+		expect(limits.contextWindow).toBe(200_000);
+		expect(limits.maxTokens).toBe(64_000);
 	});
 
 	it("resolveTurnKey prefers branch entry id over text hash", () => {

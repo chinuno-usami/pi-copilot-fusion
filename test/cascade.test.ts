@@ -1,3 +1,5 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -74,7 +76,7 @@ function baseLookup(): AvailabilityLookup {
 }
 
 function configForTest(): FusionConfig {
-	const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+	const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 	return deepMerge(config, {
 		tiers: {
 			high: {
@@ -310,7 +312,7 @@ describe("cascade handlers", () => {
 					answers: { pass: { type: "bool", probability: 0.1 } },
 					usage: { input: 3, output: 1, cacheRead: 0, cacheWrite: 0 },
 				})),
-				complete: vi.fn(),
+				streamSimple: vi.fn(),
 			},
 		} as unknown as ExtensionContext;
 
@@ -361,9 +363,11 @@ describe("cascade handlers", () => {
 				classify: vi.fn(async () => {
 					throw new Error("boom");
 				}),
-				complete: vi.fn(async () => {
-					throw new Error("boom");
-				}),
+				streamSimple: vi.fn(() => ({
+					result: async () => {
+						throw new Error("boom");
+					},
+				})),
 			},
 		} as unknown as ExtensionContext;
 

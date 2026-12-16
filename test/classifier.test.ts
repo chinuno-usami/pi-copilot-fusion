@@ -1,3 +1,5 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -93,7 +95,7 @@ describe("classifier heuristics (M2)", () => {
 });
 
 describe("classifyIntent (M2)", () => {
-	const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+	const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 
 	const emptyLookup: AvailabilityLookup = {
 		getAvailableChat: () => [],

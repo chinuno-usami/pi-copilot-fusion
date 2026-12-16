@@ -21,6 +21,14 @@ export type FusionState = {
 	/** Entry id (preferred) or short hash of this turn's real user message. */
 	turnKey?: string;
 	lastDecision?: string;
+	/** Intent/verifiable written by route() on user turns (read-only elsewhere, F2/F3). */
+	intent?: string;
+	verifiable?: boolean;
+	allowEscalation?: boolean;
+	confidence?: number;
+	/** Same-model retry count for the current failed model (F5, route()-written). */
+	retryAttempts?: number;
+	retryKey?: string;
 };
 
 function isFusionState(value: unknown): value is FusionState {
@@ -57,6 +65,12 @@ export function fusionStateEqual(a: FusionState | undefined, b: FusionState | un
 	if (a === b) return true;
 	if (!a || !b) return false;
 	return (
+		a.intent === b.intent &&
+		a.verifiable === b.verifiable &&
+		a.allowEscalation === b.allowEscalation &&
+		a.confidence === b.confidence &&
+		a.retryAttempts === b.retryAttempts &&
+		a.retryKey === b.retryKey &&
 		a.pattern === b.pattern &&
 		a.phase === b.phase &&
 		a.turnKey === b.turnKey &&

@@ -66,6 +66,7 @@ export default function (pi: ExtensionAPI): void {
 				route: createRoute(tier, {
 					getConfig: () => runtime.config,
 					appendUsage: (record) => pi.appendUsage(record),
+					appendEntry: (customType, data) => pi.appendEntry(customType, data),
 				}),
 			});
 		}

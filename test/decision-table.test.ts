@@ -1,3 +1,5 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -11,7 +13,7 @@ import {
 const packageRoot = join(fileURLToPath(new URL("..", import.meta.url)));
 
 describe("decision-table (M2)", () => {
-	const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+	const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 
 	it("maps chat → single and edit → cascade on standard", () => {
 		expect(resolvePattern(config, { tier: "standard", intent: "chat" })).toMatchObject({
@@ -41,7 +43,6 @@ describe("decision-table (M2)", () => {
 
 	it("prefers verifiable-exact rows when present, else wildcard", () => {
 		const table = [
-			...config.decisionTable,
 			{
 				tier: "standard" as const,
 				intent: "edit" as const,
@@ -49,13 +50,19 @@ describe("decision-table (M2)", () => {
 				pattern: "single" as const,
 				allowEscalation: false,
 			},
+			{
+				tier: "standard" as const,
+				intent: "edit" as const,
+				pattern: "cascade" as const,
+				allowEscalation: true,
+			},
 		];
 		const exact = findDecisionRow(table, { tier: "standard", intent: "edit", verifiable: true });
 		expect(exact?.pattern).toBe("single");
-		const wild = findDecisionRow(config.decisionTable, {
+		const wild = findDecisionRow(table, {
 			tier: "standard",
 			intent: "edit",
-			verifiable: true,
+			verifiable: false,
 		});
 		expect(wild?.pattern).toBe("cascade");
 		expect(wild?.verifiable).toBeUndefined();

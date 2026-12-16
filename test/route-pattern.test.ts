@@ -1,3 +1,5 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -60,7 +62,7 @@ describe("route pattern selection (M2)", () => {
 	}
 
 	function configForTest(): FusionConfig {
-		const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+		const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 		return deepMerge(config, {
 			tiers: {
 				standard: {
@@ -164,7 +166,7 @@ describe("route pattern selection (M2)", () => {
 					probabilities: { edit: 0.8 },
 					confidence: 0.8,
 				},
-				verifiable: { type: "bool", probability: 0.1 },
+				verifiable: { type: "bool", probability: 0.9 },
 			},
 			usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 			stopReason: "stop",

@@ -21,9 +21,11 @@ import {
 	lookupFromRegistry,
 	type AvailabilityLookup,
 } from "../router/availability.ts";
+import { countConsecutiveFailures } from "../router/classifier.ts";
 import {
 	FUSION_CRITIQUE_CUSTOM_TYPE,
 	FUSION_CRITIQUE_PREFIX,
+	findEscalateEntry,
 	lastRealUserText,
 	messageText,
 	resolveTurnKey,
@@ -36,6 +38,14 @@ import {
 	type AppendUsageFn,
 } from "../sidecar/client.ts";
 import { degradeToSingleNote } from "./single.ts";
+import {
+	UNTRUSTED_DECLARATION,
+	isProtectedFile,
+	protectedFilePlaceholder,
+	redactSecrets,
+	fitSections,
+	wrapUntrusted,
+} from "../sidecar/security.ts";
 
 export const FUSION_CONSULT_CRITICS_TOOL = "fusion_consult_critics" as const;
 
@@ -76,7 +86,9 @@ const CRITIC_SYSTEM = `You are a rigorous code critic for a coding agent.
 Report ONLY substantive issues: logic bugs, missing edge cases, concurrency hazards, and security problems.
 Ignore style, naming, and formatting nits.
 If you find no substantive issues, reply with exactly: NO_ISSUES
-Otherwise reply with a short bullet list (max 12 lines). No preamble.`;
+Otherwise reply with a short bullet list (max 12 lines). No preamble.
+Prefix every issue with a severity tag [high], [med], or [low], and add a file:line locator when you can (e.g. [high] src/a.ts:42 race condition).
+${UNTRUSTED_DECLARATION}`;
 
 function truncateChars(text: string, max: number): string {
 	if (text.length <= max) return text;
@@ -127,9 +139,13 @@ export function buildPseudoDiff(
 	const parts: string[] = [];
 	for (const change of changes) {
 		const path = change.path || "(unknown)";
+		if (isProtectedFile(path)) {
+			parts.push(protectedFilePlaceholder(path));
+			continue;
+		}
 		if (change.toolName === "write") {
 			const content = typeof change.input.content === "string" ? change.input.content : "";
-			parts.push(`--- ${path}\n+++ ${path} (new file)\n${content}`);
+			parts.push(`--- ${path}\n+++ ${path} (new file)\n${redactSecrets(content)}`);
 			continue;
 		}
 		const lines: string[] = [`--- ${path}`];
@@ -137,43 +153,90 @@ export function buildPseudoDiff(
 		if (edits.length > 0) {
 			for (const edit of edits) {
 				const row = edit as { oldText?: unknown; newText?: unknown };
-				lines.push(`-${String(row.oldText ?? "")}`);
-				lines.push(`+${String(row.newText ?? "")}`);
+				lines.push(`-${redactSecrets(String(row.oldText ?? ""))}`);
+				lines.push(`+${redactSecrets(String(row.newText ?? ""))}`);
 			}
 		} else {
-			lines.push(`-${String(change.input.oldText ?? "")}`);
-			lines.push(`+${String(change.input.newText ?? "")}`);
+			lines.push(`-${redactSecrets(String(change.input.oldText ?? ""))}`);
+			lines.push(`+${redactSecrets(String(change.input.newText ?? ""))}`);
 		}
 		parts.push(lines.join("\n"));
 	}
-	return truncateBytes(parts.join("\n\n"), maxInputBytes);
+	// F14: redact the assembled diff first, then truncate — a secret sliced
+	// by truncation must never survive as a half-leaked prefix.
+	return truncateBytes(redactSecrets(parts.join("\n\n")), maxInputBytes);
 }
 
 /**
  * Collect successful edit/write calls for the current (or latest) user turn from the branch.
  */
+function turnSliceStart(branch: readonly SessionEntry[], turnKey?: string): number {
+	const keyIdx = turnKey ? branch.findIndex((entry) => entry.id === turnKey) : -1;
+	if (keyIdx >= 0) return keyIdx;
+	let start = 0;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry?.type !== "message") continue;
+		const message = entry.message;
+		if (message.role !== "user") continue;
+		const text = messageText(message as Message);
+		if (text.startsWith(FUSION_CRITIQUE_PREFIX) || text.startsWith("[fusion:rejected]")) continue;
+		start = i;
+		break;
+	}
+	return start;
+}
+
+/**
+ * Files touched by successful mutating bash commands this turn (F9 pseudo-diff sources).
+ */
+export function collectBashModifiedFiles(
+	branch: readonly SessionEntry[],
+	turnKey: string | undefined,
+	bashMutatingPatterns: readonly string[] = [],
+): string[] {
+	const start = turnSliceStart(branch, turnKey);
+	const commandById = new Map<string, string>();
+	const okById = new Map<string, boolean>();
+	for (let i = start; i < branch.length; i++) {
+		const entry = branch[i]!;
+		if (entry.type !== "message") continue;
+		const message = entry.message as Message;
+		if (message.role === "assistant") {
+			const content = (message as { content?: unknown }).content;
+			if (!Array.isArray(content)) continue;
+			for (const block of content as Array<Record<string, unknown>>) {
+				if (block.type !== "toolCall") continue;
+				commandById.set(String(block.id), block.name === "bash" && typeof (block.arguments as Record<string, unknown>)?.command === "string" ? String((block.arguments as Record<string, unknown>).command) : "");
+			}
+		} else if (message.role === "toolResult") {
+			const id = "toolCallId" in message ? String(message.toolCallId) : "";
+			if (id) okById.set(id, !("isError" in message && message.isError));
+		}
+	}
+	const patterns = bashMutatingPatterns.map((source) => {
+		try { return new RegExp(source); } catch { return null; }
+	}).filter((re): re is RegExp => re !== null);
+	const files: string[] = [];
+	const seen = new Set<string>();
+	for (const [id, command] of commandById) {
+		if (!command || okById.get(id) !== true) continue;
+		if (patterns.length > 0 && !patterns.some((re) => re.test(command))) continue;
+		const tokens = command.match(/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10}/g) ?? [];
+		for (const token of tokens) {
+			const clean = token.replace(/^\/+/, "");
+			if (clean.includes("://") || clean.startsWith("www.")) continue;
+			if (!seen.has(clean)) { seen.add(clean); files.push(clean); }
+		}
+	}
+	return files;
+}
+
 export function collectSuccessfulFileChanges(
 	branch: readonly SessionEntry[],
 	turnKey?: string,
 ): FileChange[] {
-	let start = 0;
-	// turnKey may be a shortHash fallback that matches no entry id; in that case
-	// scan from the last real user message instead of the whole branch.
-	const keyIdx = turnKey ? branch.findIndex((entry) => entry.id === turnKey) : -1;
-	if (keyIdx >= 0) {
-		start = keyIdx;
-	} else {
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i];
-			if (entry?.type !== "message") continue;
-			const message = entry.message;
-			if (message.role !== "user") continue;
-			const text = messageText(message as Message);
-			if (text.startsWith(FUSION_CRITIQUE_PREFIX) || text.startsWith("[fusion:rejected]")) continue;
-			start = i;
-			break;
-		}
-	}
+	const start = turnSliceStart(branch, turnKey);
 
 	const callById = new Map<string, { toolName: string; input: Record<string, unknown> }>();
 	const resultOk = new Map<string, boolean>();
@@ -268,23 +331,71 @@ function normalizeIssueLines(text: string): string[] {
 	if (!trimmed || /^NO_ISSUES\b/i.test(trimmed)) return [];
 	return trimmed
 		.split(/\r?\n/)
-		.map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+		// Bullet markers require trailing whitespace: a leading `**` is
+		// markdown bold around the severity tag (`**[HIGH]** …`), not a bullet.
+		.map((line) => line.replace(/^\s*(?:[-*•]\s+|\*\*\s*(?=\S))/, "").trim())
 		.filter((line) => line.length > 0 && !/^NO_ISSUES\b/i.test(line));
 }
 
-/** Aggregate critic replies; empty string means nothing to inject. */
+export type CritiqueReply = string | { text: string; model?: string };
+
+type SeverityKey = "low" | "med" | "high";
+
+/**
+ * Parse a critic severity tag tolerantly (F9): `[high]`, `**[HIGH]**`,
+ * `High: …`, `high - …`, `(med) …`. Returns undefined for untagged lines.
+ */
+function parseIssueSeverity(line: string): SeverityKey | undefined {
+	// Tolerate bare bold tags (`**[HIGH]**`, `**High:**`, `**high**` with no
+	// "- " bullet prefix): drop `**` markers, then any stray leading bullet
+	// character left over (e.g. `*[HIGH]**`), before anchoring the tag.
+	const probe = line
+		.replace(/\*\*/g, "")
+		.replace(/^\s*[-*•]\s*/, "")
+		.trim();
+	const bracket = /^\[\s*(high|critical|med|medium|moderate|low)\s*\]/i.exec(probe)?.[1]?.toLowerCase();
+	const word =
+		bracket ??
+		/^\(?\s*(high|critical|med|medium|moderate|low)\b\s*\)?(?:\s*[:\-–—]\s*|\s+-\s+|\s+|$)/i.exec(probe)?.[1]?.toLowerCase();
+	if (!word) return undefined;
+	if (word === "critical" || word === "high") return "high";
+	if (word === "low") return "low";
+	return "med";
+}
+
+/** A locator is only `path.ext:line` (F9) — times/errors like `12:30` never count. */
+function hasIssueLocator(line: string): boolean {
+	return /[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,10}:\d+\b/.test(line);
+}
+
+/**
+ * Aggregate critic replies; empty string means nothing to inject.
+ * Untagged issues count as `med` (F9).
+ */
 export function aggregateCritiqueFeedback(
-	replies: readonly string[],
+	replies: readonly CritiqueReply[],
 	maxFeedbackChars: number,
+	options?: { minSeverity?: "low" | "med" | "high" },
 ): string {
+	const rank: Record<string, number> = { low: 0, med: 1, high: 2 };
+	const minRank = options?.minSeverity ? rank[options.minSeverity] : undefined;
 	const seen = new Set<string>();
 	const lines: string[] = [];
 	for (const reply of replies) {
-		for (const line of normalizeIssueLines(reply)) {
+		const text = typeof reply === "string" ? reply : reply.text;
+		const model = typeof reply === "string" ? undefined : reply.model;
+		for (const line of normalizeIssueLines(text)) {
+			const severity = parseIssueSeverity(line);
+			const hasLocator = hasIssueLocator(line);
+			if (minRank !== undefined) {
+				const effectiveRank = severity !== undefined ? rank[severity]! : rank.med!;
+				const meetsSeverity = effectiveRank >= minRank;
+				if (!meetsSeverity && !hasLocator) continue;
+			}
 			const key = line.toLowerCase();
 			if (seen.has(key)) continue;
 			seen.add(key);
-			lines.push(`- ${line}`);
+			lines.push(model ? `- ${line} (critic: ${model})` : `- ${line}`);
 		}
 	}
 	if (lines.length === 0) return "";
@@ -317,18 +428,25 @@ export type CritiqueInput =
 	  };
 
 function buildCriticUserPrompt(input: CritiqueInput, maxInputBytes: number): string {
+	// fitSections keeps each <untrusted> block closed under the byte budget
+	// (escaping inflates `<`/`>`, so a flat truncate could cut a closing tag).
 	if (input.kind === "consult") {
-		return truncateBytes(
-			`Question:\n${input.question}\n\nProposed plan:\n${input.plan}`,
+		return fitSections(
+			[
+				{ label: "question", text: input.question },
+				{ label: "proposed-plan", text: input.plan },
+			],
 			maxInputBytes,
 		);
 	}
-	return truncateBytes(
+	return fitSections(
 		[
-			`User request:\n${input.userText || "(empty)"}`,
-			`Assistant reply (truncated):\n${truncateChars(input.assistantText || "(empty)", 4000)}`,
-			`Pseudo-diff of successful edit/write this turn:\n${input.pseudoDiff || "(none)"}`,
-		].join("\n\n"),
+			{ label: "user-request", text: truncateChars(input.userText || "(empty)", 4000) },
+			// F14: redact before truncating so a boundary-straddling secret
+			// cannot leak its prefix fragment into the critic prompt.
+			{ label: "assistant-reply", text: truncateChars(redactSecrets(input.assistantText || "(empty)"), 4000) },
+			{ label: "pseudo-diff", text: input.pseudoDiff || "(none)" },
+		],
 		maxInputBytes,
 	);
 }
@@ -380,15 +498,19 @@ export async function runCritics(options: {
 				system: CRITIC_SYSTEM,
 				messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
 				timeoutMs: options.config.critique.timeoutMs,
+				thinkingLevel: critic.candidate.thinkingLevel,
 			});
 			if (!result || result.stopReason !== "stop") {
 				throw new Error(`critic ${critic.candidate.provider}/${critic.candidate.id} failed`);
 			}
-			return extractAssistantText(result);
+			return {
+				text: extractAssistantText(result),
+				model: `${critic.candidate.provider}/${critic.candidate.id}`,
+			};
 		}),
 	);
 
-	const replies: string[] = [];
+	const replies: CritiqueReply[] = [];
 	for (const item of settled) {
 		if (item.status === "fulfilled") replies.push(item.value);
 	}
@@ -400,7 +522,9 @@ export async function runCritics(options: {
 		};
 	}
 
-	const feedback = aggregateCritiqueFeedback(replies, options.config.critique.maxFeedbackChars);
+	const feedback = aggregateCritiqueFeedback(replies, options.config.critique.maxFeedbackChars, {
+		minSeverity: options.config.critique.minSeverity,
+	});
 	if (!feedback) {
 		return { ok: false, reason: "no substantive issues" };
 	}
@@ -437,17 +561,55 @@ export function createCritiqueHandlers(host: CritiqueHost) {
 
 		const { branch, messages } = branchMessages(ctx);
 		const state = readFusionState(branch);
-		if (!state || state.pattern !== "critique") return;
+		if (!state) return;
 		// Revise loop guard: already injected this turn.
 		if (state.phase === "revise") return;
 
+		const config = host.getConfig();
 		const turnKey = state.turnKey ?? resolveTurnKey(messages, branch);
 		if (turnAlreadyHasCritique(branch, turnKey, event.entries)) return;
+
+		// F2: second trigger — autoCritique on non-critique patterns.
+		// intent is read from route()-written state only; never re-classified here.
+		if (state.pattern !== "critique") {
+			const autoCritique = config.tiers[tier].autoCritique;
+			if (!autoCritique?.enabled) return;
+			const intentMatch = !!(
+				state.intent &&
+				autoCritique.intents?.includes(state.intent as never)
+			);
+			// At settle the current turn is complete, so its failure counts (F2).
+			const consecutive = countConsecutiveFailures(messages, branch, { includeCurrent: true });
+			const needed = autoCritique.onConsecutiveFailures ?? 2;
+			if (!intentMatch && consecutive < needed) return;
+			// Already escalated this turn: no auto critique on top (F2/F4).
+			if (findEscalateEntry(branch, turnKey)) return;
+		}
 
 		const changes = collectSuccessfulFileChanges(branch, turnKey);
 		if (changes.length === 0) return;
 
-		const config = host.getConfig();
+		// F13 (optional budget): skip when this turn's sidecar spend already exceeds budget.
+		// When this turn's start entry cannot be located, skip the budget check
+		// entirely — summing from the branch head would charge all history to
+		// this turn.
+		const budgetLimit = config.budget.maxSidecarCostPerTurnUsd;
+		if (budgetLimit > 0) {
+			const startIdx = branch.findIndex((entry) => entry.id === turnKey);
+			if (startIdx >= 0) {
+				let spent = 0;
+				for (let i = startIdx; i < branch.length; i++) {
+					const entry = branch[i]!;
+					if (entry.type !== "usage" || !entry.kind.startsWith("fusion-")) continue;
+					spent += entry.usage.cost?.total ?? 0;
+				}
+				if (spent >= budgetLimit) return;
+			}
+		}
+		const bashFiles = collectBashModifiedFiles(branch, turnKey, config.judge.bashMutatingPatterns);
+		const pseudoDiff =
+			buildPseudoDiff(changes, config.critique.maxInputBytes) +
+			(bashFiles.length > 0 ? `\nBash-modified files: ${bashFiles.join(", ")}` : "");
 		const lookup = host.getLookup?.(ctx) ?? lookupFromRegistry(ctx.modelRegistry);
 		const result = await runCritics({
 			config,
@@ -461,7 +623,7 @@ export function createCritiqueHandlers(host: CritiqueHost) {
 				kind: "diff",
 				userText: lastRealUserText(messages),
 				assistantText: lastAssistantText(messages),
-				pseudoDiff: buildPseudoDiff(changes, config.critique.maxInputBytes),
+				pseudoDiff,
 			},
 		});
 
@@ -526,7 +688,12 @@ export async function runManualCritique(
 			kind: "diff",
 			userText: lastRealUserText(messages),
 			assistantText: lastAssistantText(messages),
-			pseudoDiff: buildPseudoDiff(effectiveChanges, config.critique.maxInputBytes),
+			pseudoDiff:
+				buildPseudoDiff(effectiveChanges, config.critique.maxInputBytes) +
+				(() => {
+					const files = collectBashModifiedFiles(branch, turnKey, config.judge.bashMutatingPatterns);
+					return files.length > 0 ? `\nBash-modified files: ${files.join(", ")}` : "";
+				})(),
 		},
 	});
 

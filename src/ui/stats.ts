@@ -9,6 +9,12 @@ import {
 	isUnpriced,
 	type ModelCostRates,
 } from "../router/cache-guard.ts";
+import {
+	FUSION_CRITIQUE_CUSTOM_TYPE,
+	FUSION_DECISION_CUSTOM_TYPE,
+	FUSION_ESCALATE_CUSTOM_TYPE,
+	type FusionDecisionData,
+} from "../router/markers.ts";
 
 /** Providers whose catalog prices are subscription list prices (reference only). */
 export const SUBSCRIPTION_PROVIDERS = new Set([
@@ -40,6 +46,17 @@ export type UsageBucket = UsageBucketKey & {
 export type FusionStatsReport = {
 	/** Sum of priced actual USD (assistant + fusion-* sidecar). */
 	actualUsd: number;
+	workhorseBaselineUsd: number | null;
+	savingsVsWorkhorseUsd: number | null;
+	savingsVsWorkhorseRatio: number | null;
+	patternShares: { pattern: string; count: number; ratio: number }[];
+	decisionCount: number;
+	escalateCount: number;
+	escalateRate: number | null;
+	critiqueCount: number;
+	critiqueRate: number | null;
+	cacheHitRate: number | null;
+	avgCostByPattern: Record<string, number>;
 	/** Same priced tokens re-billed at root_heavy catalog rates (estimate). */
 	baselineUsd: number | null;
 	savingsUsd: number | null;
@@ -154,6 +171,8 @@ export type ComputeFusionStatsInput = {
 	branch: readonly SessionEntry[];
 	/** Catalog rates for the resolved root_heavy model; missing ⇒ no baseline. */
 	rootHeavyCost?: ModelCostRates;
+	/** Catalog rates for root_workhorse; missing ⇒ no workhorse baseline (F11). */
+	rootWorkhorseCost?: ModelCostRates;
 	/** Lookup catalog rates for provider/id (availability / registry). */
 	getModelCost?: (provider: string, model: string) => ModelCostRates | undefined;
 	subscriptionProviders?: ReadonlySet<string>;
@@ -174,12 +193,18 @@ export function computeFusionStats(input: ComputeFusionStatsInput): FusionStatsR
 
 	let actualUsd = 0;
 	let baselineUsd = 0;
+	let workhorseBaselineUsd = 0;
+	let totalInput = 0;
+	let totalCacheRead = 0;
 	let hasPriced = false;
 	let hasUnpriced = false;
 	let hasSubscriptionCatalog = false;
 	let baselinePossible = Boolean(input.rootHeavyCost && !isUnpriced(input.rootHeavyCost));
+	const workhorsePossible = Boolean(input.rootWorkhorseCost && !isUnpriced(input.rootWorkhorseCost));
 
 	for (const row of collectBranchUsage(input.branch)) {
+		totalInput += row.usage.input ?? 0;
+		totalCacheRead += row.usage.cacheRead ?? 0;
 		const catalog = input.getModelCost?.(row.provider, row.model);
 		const unpriced = isUnpriced(catalog);
 		const tokens = emptyTokens();
@@ -230,6 +255,12 @@ export function computeFusionStats(input: ComputeFusionStatsInput): FusionStatsR
 				input.rootHeavyCost,
 			);
 		}
+		if (workhorsePossible && input.rootWorkhorseCost) {
+			workhorseBaselineUsd += estimateUsd(
+				{ input: tokens.input, output: tokens.output, cacheRead: tokens.cacheRead, cacheWrite: tokens.cacheWrite },
+				input.rootWorkhorseCost,
+			);
+		}
 	}
 
 	if (hasUnpriced) {
@@ -251,12 +282,115 @@ export function computeFusionStats(input: ComputeFusionStatsInput): FusionStatsR
 		savingsRatio = (baseline - actualUsd) / baseline;
 	}
 
+	// F11 aggregates from branch custom entries (no in-memory state).
+	// Decisions are deduplicated by turnKey (first wins; entries without a
+	// turnKey fall back to their entry id) so a duplicated fusion-decision
+	// never inflates counts, shares, rates, or per-pattern cost denominators.
+	const rawDecisionEntries = input.branch.filter(
+		(entry) => entry.type === "custom" && entry.customType === FUSION_DECISION_CUSTOM_TYPE,
+	);
+	const seenDecisionKeys = new Set<string>();
+	const decisionEntries = rawDecisionEntries.filter((entry) => {
+		const data = (entry as Extract<SessionEntry, { type: "custom" }>).data as
+			| FusionDecisionData
+			| undefined;
+		const key =
+			typeof data?.turnKey === "string" && data.turnKey
+				? `turn:${data.turnKey}`
+				: `entry:${entry.id}`;
+		if (seenDecisionKeys.has(key)) return false;
+		seenDecisionKeys.add(key);
+		return true;
+	});
+	const keptDecisionEntryIds = new Set(decisionEntries.map((entry) => entry.id));
+	const decisionCount = decisionEntries.length;
+	const patternCounts = new Map<string, number>();
+	for (const entry of decisionEntries) {
+		const data = (entry as Extract<SessionEntry, { type: "custom" }>).data as FusionDecisionData | undefined;
+		const pattern = data?.pattern ?? "unknown";
+		patternCounts.set(pattern, (patternCounts.get(pattern) ?? 0) + 1);
+	}
+	const patternShares = [...patternCounts.entries()].map(([pattern, count]) => ({
+		pattern,
+		count,
+		ratio: decisionCount > 0 ? count / decisionCount : 0,
+	}));
+	const escalateEntries = input.branch.filter(
+		(entry) => entry.type === "custom" && entry.customType === FUSION_ESCALATE_CUSTOM_TYPE,
+	);
+	const escalateCount = escalateEntries.length;
+	// Rate is per-turn (distinct turnKey), clamped to <=1: a turn can carry
+	// more than one fusion-escalate entry (judge reject + verify-fail path).
+	const escalatedTurnKeys = new Set(
+		escalateEntries.map((entry) =>
+			(entry as Extract<SessionEntry, { type: "custom" }>).data &&
+			typeof ((entry as Extract<SessionEntry, { type: "custom" }>).data as { turnKey?: unknown }).turnKey === "string"
+				? String(((entry as Extract<SessionEntry, { type: "custom" }>).data as { turnKey: string }).turnKey)
+				: entry.id,
+		),
+	);
+	const critiqueCount = input.branch.filter(
+		(entry) => entry.type === "custom_message" && entry.customType === FUSION_CRITIQUE_CUSTOM_TYPE,
+	).length;
+	const cacheDenom = totalInput + totalCacheRead;
+	const cacheHitRate = cacheDenom > 0 ? totalCacheRead / cacheDenom : null;
+	const segmentCost = new Map<string, number>();
+	{
+		let currentPattern: string | undefined;
+		for (const entry of input.branch) {
+			if (entry.type === "custom" && entry.customType === FUSION_DECISION_CUSTOM_TYPE) {
+				// Duplicate (same turnKey) decisions do not re-segment costs (F11).
+				if (!keptDecisionEntryIds.has(entry.id)) continue;
+				currentPattern = (entry.data as FusionDecisionData | undefined)?.pattern ?? "unknown";
+				continue;
+			}
+			if (!currentPattern) continue;
+			let provider: string | undefined;
+			let model: string | undefined;
+			let usage: UsageLike | undefined;
+			if (entry.type === "message") {
+				const message = entry.message as { role?: string; provider?: string; model?: string; usage?: UsageLike };
+				if (message.role !== "assistant" || !message.usage) continue;
+				provider = message.provider; model = message.model; usage = message.usage;
+			} else if (entry.type === "usage" && entry.kind.startsWith("fusion-")) {
+				provider = entry.provider; model = entry.model; usage = entry.usage;
+			} else continue;
+			const catalog = provider && model ? input.getModelCost?.(provider, model) : undefined;
+			if (isUnpriced(catalog) || !usage) continue;
+			let cost = typeof usage.cost?.total === "number" ? usage.cost.total : 0;
+			if (cost === 0 && catalog) {
+				cost = estimateUsd({ input: usage.input ?? 0, output: usage.output ?? 0, cacheRead: usage.cacheRead ?? 0, cacheWrite: usage.cacheWrite ?? 0 }, catalog);
+			}
+			segmentCost.set(currentPattern, (segmentCost.get(currentPattern) ?? 0) + cost);
+		}
+	}
+	const avgCostByPattern: Record<string, number> = {};
+	for (const [pattern, count] of patternCounts) {
+		avgCostByPattern[pattern] = count > 0 ? (segmentCost.get(pattern) ?? 0) / count : 0;
+	}
+
 	if (!hasPriced && !hasUnpriced) {
 		notes.push("本会话尚无 assistant / fusion-* usage。");
 	}
 
+	const workhorseBaseline = workhorsePossible ? workhorseBaselineUsd : null;
+	const savingsVsWorkhorseUsd = workhorseBaseline !== null ? workhorseBaseline - actualUsd : null;
 	return {
 		actualUsd,
+		workhorseBaselineUsd: workhorseBaseline,
+		savingsVsWorkhorseUsd,
+		savingsVsWorkhorseRatio:
+			workhorseBaseline !== null && workhorseBaseline > 0 && hasPriced
+				? (workhorseBaseline - actualUsd) / workhorseBaseline
+				: null,
+		patternShares,
+		decisionCount,
+		escalateCount,
+		escalateRate: decisionCount > 0 ? Math.min(1, escalatedTurnKeys.size / decisionCount) : null,
+		critiqueCount,
+		critiqueRate: decisionCount > 0 ? Math.min(1, critiqueCount / decisionCount) : null,
+		cacheHitRate,
+		avgCostByPattern,
 		baselineUsd: baseline,
 		savingsUsd,
 		savingsRatio,
@@ -314,6 +448,30 @@ export function formatFusionStats(report: FusionStatsReport): string {
 		lines.push("  savings: (n/a)");
 	}
 
+	lines.push(
+		report.workhorseBaselineUsd !== null
+			? `  baseline (root_workhorse estimate): ${formatUsd(report.workhorseBaselineUsd)}`
+			: "  baseline (root_workhorse estimate): (unavailable)",
+	);
+	if (report.savingsVsWorkhorseUsd !== null && report.savingsVsWorkhorseRatio !== null) {
+		lines.push(`  savings vs workhorse: ${formatUsd(report.savingsVsWorkhorseUsd)} (${formatPct(report.savingsVsWorkhorseRatio)})`);
+	}
+	if (report.patternShares.length > 0) {
+		lines.push("  patterns:");
+		for (const share of report.patternShares) {
+			lines.push(`    ${share.pattern}: ${formatPct(share.ratio)} (${share.count})`);
+		}
+	}
+	lines.push(
+		`  escalate rate: ${report.escalateRate !== null ? formatPct(report.escalateRate) : "(n/a)"} (${report.escalateCount}/${report.decisionCount})`,
+		`  critique rate: ${report.critiqueRate !== null ? formatPct(report.critiqueRate) : "(n/a)"} (${report.critiqueCount}/${report.decisionCount})`,
+		`  cache hit rate: ${report.cacheHitRate !== null ? formatPct(report.cacheHitRate) : "(n/a)"}`,
+	);
+	const avgEntries = Object.entries(report.avgCostByPattern);
+	if (avgEntries.length > 0) {
+		lines.push("  avg cost by pattern:");
+		for (const [pattern, avg] of avgEntries) lines.push(`    ${pattern}: ${formatUsd(avg)}`);
+	}
 	lines.push(...formatBucketLines("Priced", report.priced, true));
 	lines.push(...formatBucketLines("Unpriced (excluded from savings %)", report.unpriced, false));
 	lines.push("Notes:");

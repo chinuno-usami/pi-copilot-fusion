@@ -39,7 +39,7 @@ npm test        # vitest run
 2. 用户级 `~/.pi/agent/fusion.json`
 3. 项目级 `<cwd>/.pi/fusion.json`（仅当项目已信任）
 
-示例见 `config/fusion.example.json`。按档位手动指定角色模型：
+示例见 `config/fusion.example.json`（最小覆盖层：仅 `version` 与 `tiers.*.roles` / `defaults.roles`；tier 已支持按字段部分覆盖，只写 `roles` 也能加载）。按档位手动指定角色模型：
 
 ```jsonc
 {
@@ -60,20 +60,24 @@ npm test        # vitest run
 }
 ```
 
-重载：`/fusion reload`（会重新注册虚拟模型 limits + route 闭包）。
+重载：`/fusion reload`（会重新注册虚拟模型 limits + route 闭包，并输出配置校验 warnings：缺失的 tier×intent、不可达 decision 行（exact 优先于通配、与顺序无关）、重复候选、critic 与 root 同家族）。
+
+关键默认（`config/default-policies.json`，均可在 `fusion.json` 覆盖）：`classifier.contextUserMessages`（分类携带最近用户消息）、`judge.failMode`（判官不可用时 mutating bash 拦截/edit 放行）、`escalation.onVerifyFailures/maxPerTurn`（轮内验证失败升级）、`retry.sameModelAttempts/cooldownMs`（同模型重试；候选连续失败才冷却、成功即重置，普通轮解析与 `/fusion roles` 都跳过冷却候选，context overflow 直接换更大窗口的 root）、`cache.forceSwitchIntents`（debug/architecture 强制升 heavy，但不越过档位 `maxEscalation`）、`critique.minSeverity`（注入严重度门槛）、`cascade.compactionRole`（direct/compaction 角色）、`thinking.byIntent`（主路由档位映射，默认关）、`budget.maxSidecarCostPerTurnUsd`（sidecar 轮预算，0=不限）。
 
 ### 数据外发
 
 - Sidecar（classifier / Judge / Critic）与所有路由目标**只能**调用合并配置中出现的模型。
 - 不会自动发现、不会跨配置回退到其他厂商。
 - 请用自己的 `fusion.json` 覆盖内置示例池，避免把请求打到你未授权的 provider。
+- Judge/Critic 输入中文件内容与 diff 包进 `<untrusted>` 块（块内 `<` `>` 转义为 `&lt;` `&gt;`，按转义后字节预算截断且始终闭合）并脱敏常见 secret（`sk-`、`AKIA…`、`gh[pousr]_`/`github_pat_`、`AIza…`、JWT、`xox[bp]-`、私钥块）；`.env*`、`*.pem`/`*.key`/`*.p12`、`id_{rsa,dsa,ecdsa,ed25519}*`、`.npmrc`/`.netrc`/`.pypirc`/`.git-credentials`/`credentials(.json)` 只发文件名。
+- Cascade 批次中因 `judge.maxTotalBytes` 放不下的 mutating bash 不会未审执行：整批拒绝并升级。
 
 ## `/fusion` 命令
 
 | 参数 | 作用 |
 |------|------|
 | （空）/ `status` | pattern / root / 节省摘要；刷新 footer |
-| `stats` | 实际花费 vs `root_heavy` 基线（含 fusion-* sidecar）；无定价模型单列 |
+| `stats` | 实际花费 vs `root_heavy` 与 `root_workhorse` 双基线（含 fusion-* sidecar）；pattern 占比、escalate（按轮去重）/critique 率（均 ≤100%）、cache 命中率、每 pattern 平均成本；无定价模型单列 |
 | `standard` \| `high` \| `max` | `pi.setModel(fusion/<tier>)`（**唯一**允许的 setModel 路径） |
 | `roles` | 各角色解析结果、来源层、是否可用 |
 | `critique` | 手动触发 Critique（会话忙时拒绝） |
@@ -86,8 +90,8 @@ npm test        # vitest run
 ## 模式摘要
 
 - **Single**：粘性 root，无 sidecar 裁判。
-- **Cascade**：drafter 起草 → tool_call Judge → 拒绝则 turn_end 隐藏草稿并 escalate 到 `root_heavy`。
-- **Critique**：异构 critic；经 `agent_before_settle` 以 `custom_message`（`fusion-critique`）单次注入；**不用** context 钩子，避免污染主会话 Prompt Cache。
+- **Cascade**：drafter 起草 → tool_call Judge → 拒绝则 turn_end 隐藏草稿并 escalate 到 `root_heavy`；轮内验证类 bash 累计失败达阈值时，同一 `turn_end` 只写 `fusion-escalate` 记录触发升级（不隐藏消息）。
+- **Critique**：异构 critic；经 `agent_before_settle` 以 `custom_message`（`fusion-critique`）单次注入；**不用** context 钩子，避免污染主会话 Prompt Cache。非 critique pattern 时也可按档位 `autoCritique`（intent 命中或连续失败）自动触发；仅注入严重度达标或带 `file:line` 的问题，并标注来源 critic 模型。
 
 物理路由只经 `registerVirtualModel.route()+state`；阶段状态只由 `route()` 写入，其他钩子从 branch 读 `pi.virtual-model-state`。
 
@@ -101,7 +105,8 @@ npm test        # vitest run
 
 - **现算**：从 `sessionManager.getBranch()` 读取，不维护内存累加器。
 - **实际** = assistant 消息 usage + `fusion-classifier` / `fusion-judge` / `fusion-critic` usage entry。
-- **基线** = 同样 token（含 cache 读写比例）按当前档位已解析的 `root_heavy` 目录价重算；输出标注「基线为估算」。
+- **基线** = 同样 token（含 cache 读写比例）按当前档位已解析的 `root_heavy` 与 `root_workhorse` 目录价重算（双基线）；输出标注「基线为估算」。
+- **决策遥测**：`route()` 每用户轮以 `appendEntry("fusion-decision", …)` 写 intent/verifiable/pattern/模型/contextTokens/cacheHot/耗时（不进上下文）；retry 失败写 `fusion-retry` 记录供冷却与 roles 标注。`/fusion stats` 从 branch 现算 pattern 占比、escalate 率、critique 注入率、cacheRead/(input+cacheRead) 命中率与每 pattern 平均成本。
 - **无定价**（`cost` 缺失或全 0，如部分 kiro / 本地代理）：单列请求数与 token，**不计入**节省比例，并提示数据不完整。
 - **订阅制**（如 `github-copilot`）目录价只是换算参考，须与账单区分。
 
@@ -114,7 +119,7 @@ npm test        # vitest run
 1. `route()` 内 `ctx.sessionManager.getBranch()` 可用。
 2. `turn_end` 返回的 boundary entries 在下一次 `route()` 之前已写入 branch。
 
-主路径依赖 `fusion-escalate` custom entry；若宿主改变 boundary 提交顺序，仍有 messages 中 `[fusion:rejected]` 兜底。禁止用 context 钩子隐藏被拒草稿。
+主路径依赖 `fusion-escalate` custom entry；若宿主改变 boundary 提交顺序，仍有 messages 中 `[fusion:rejected]` 兜底。禁止用 context 钩子隐藏被拒草稿。轮内验证失败升级（F4）同样在 `turn_end` 写 `fusion-escalate`，计数=本轮 branch 已落盘的验证失败 + 本次 event 的失败。
 
 ### 其他
 

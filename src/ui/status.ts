@@ -12,6 +12,7 @@ import {
 
 export type StatusCostContext = {
 	rootHeavyCost?: ModelCostRates;
+	rootWorkhorseCost?: ModelCostRates;
 	getModelCost?: (provider: string, model: string) => ModelCostRates | undefined;
 };
 
@@ -29,6 +30,7 @@ export function statsFromContext(
 	return computeFusionStats({
 		branch,
 		rootHeavyCost: cost?.rootHeavyCost,
+		rootWorkhorseCost: cost?.rootWorkhorseCost,
 		getModelCost: cost?.getModelCost,
 	});
 }
@@ -54,6 +56,7 @@ export function refreshFusionStatus(
 	const report = computeFusionStats({
 		branch,
 		rootHeavyCost: cost?.rootHeavyCost,
+		rootWorkhorseCost: cost?.rootWorkhorseCost,
 		getModelCost: cost?.getModelCost,
 	});
 	const savings = formatSavingsSummary(report);
@@ -83,6 +86,7 @@ export function formatStatusReport(
 	const report = computeFusionStats({
 		branch,
 		rootHeavyCost: cost?.rootHeavyCost,
+		rootWorkhorseCost: cost?.rootWorkhorseCost,
 		getModelCost: cost?.getModelCost,
 	});
 	const savings = formatSavingsSummary(report);

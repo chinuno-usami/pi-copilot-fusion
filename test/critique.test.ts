@@ -1,3 +1,5 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -62,7 +64,7 @@ function baseLookup(extra: ReturnType<typeof chatModel>[] = []): AvailabilityLoo
 }
 
 function configForTest(): FusionConfig {
-	const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+	const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 	return deepMerge(config, {
 		tiers: {
 			high: {
@@ -453,22 +455,24 @@ describe("agent_before_settle auto critique", () => {
 			} as never),
 		];
 
-		const complete = vi.fn(async (model: { id: string }) => ({
-			role: "assistant",
-			content: [{ type: "text", text: `- issue from ${model.id}` }],
-			api: "openai-completions",
-			provider: "github-copilot",
-			model: model.id,
-			usage: {
-				input: 10,
-				output: 5,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 15,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
+		const streamSimple = vi.fn((model: { id: string }) => ({
+			result: async () => ({
+				role: "assistant",
+				content: [{ type: "text", text: `- [high] issue from ${model.id} src/a.ts:1` }],
+				api: "openai-completions",
+				provider: "github-copilot",
+				model: model.id,
+				usage: {
+					input: 10,
+					output: 5,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 15,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: Date.now(),
+			}),
 		}));
 
 		const ctx = {
@@ -476,7 +480,7 @@ describe("agent_before_settle auto critique", () => {
 			hasUI: false,
 			signal: new AbortController().signal,
 			sessionManager: { getBranch: () => branch },
-			modelRegistry: { complete, getAvailable: () => lookup.getAvailableChat(), find: lookup.findChat },
+			modelRegistry: { streamSimple, getAvailable: () => lookup.getAvailableChat(), find: lookup.findChat },
 			ui: { notify: vi.fn() },
 		} as unknown as ExtensionContext;
 
@@ -570,22 +574,24 @@ describe("agent_before_settle auto critique", () => {
 			signal: undefined,
 			sessionManager: { getBranch: () => branch },
 			modelRegistry: {
-				complete: async () => ({
-					role: "assistant",
-					content: [{ type: "text", text: "NO_ISSUES" }],
-					api: "openai-completions",
-					provider: "github-copilot",
-					model: "gemini-4-neon",
-					usage: {
-						input: 1,
-						output: 1,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 2,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: Date.now(),
+				streamSimple: () => ({
+					result: async () => ({
+						role: "assistant",
+						content: [{ type: "text", text: "NO_ISSUES" }],
+						api: "openai-completions",
+						provider: "github-copilot",
+						model: "gemini-4-neon",
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					}),
 				}),
 				getAvailable: () => lookup.getAvailableChat(),
 				find: lookup.findChat,

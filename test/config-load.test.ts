@@ -51,7 +51,7 @@ function classifierModel(provider: string, id: string) {
 
 describe("config load + merge", () => {
 	it("loads built-in default-policies with §5.3 defaults and example models", () => {
-		const { config, layers } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+		const { config, layers } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 		expect(layers).toEqual(["builtin"]);
 		expect(config.version).toBe(1);
 		expect(config.classifier.timeoutMs).toBe(4000);
@@ -182,7 +182,7 @@ describe("availability + role degradation", () => {
 	}
 
 	it("filters wrong-type candidates and picks first available", async () => {
-		const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+		const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 		const patched: FusionConfig = deepMerge(config, {
 			tiers: {
 				standard: {
@@ -243,7 +243,7 @@ describe("availability + role degradation", () => {
 	});
 
 	it("disables cascade/critique per degradation rules and falls root_workhorse → root_heavy", async () => {
-		const { config } = loadFusionConfig({ packageRoot, isProjectTrusted: false });
+		const { config } = loadFusionConfig({ packageRoot, agentDir: mkdtempSync(join(tmpdir(), "fusion-test-agent-")), isProjectTrusted: false });
 		const noDrafter: FusionConfig = deepMerge(config, {
 			tiers: {
 				standard: {

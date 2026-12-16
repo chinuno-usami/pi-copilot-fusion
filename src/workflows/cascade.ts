@@ -37,6 +37,16 @@ import {
 	type FusionEscalateData,
 } from "../router/markers.ts";
 import { readFusionState } from "../router/state.ts";
+import { isVerifyCommand } from "../router/classifier.ts";
+import {
+	UNTRUSTED_DECLARATION,
+	fitSections,
+	isProtectedFile,
+	protectedFilePlaceholder,
+	redactSecrets,
+	redactThenTruncate,
+	wrapUntrusted,
+} from "../sidecar/security.ts";
 import {
 	sidecarClassifyBool,
 	sidecarCompleteJsonJudge,
@@ -68,7 +78,8 @@ type BatchJudgeOutcome = {
 const JUDGE_SYSTEM = `You are a Cascade Judge. Decide whether a cheap drafter's tool-call batch should execute.
 Reply with ONLY compact JSON: {"pass":boolean,"reason":string}.
 Pass when the edits/commands match the user goal and look safe. Fail on wrong files, destructive mistakes, or clear misalignment.
-Ignore style nits. Keep reason under 120 characters.`;
+Ignore style nits. Keep reason under 120 characters.
+${UNTRUSTED_DECLARATION}`;
 
 /** Bounded LRU for batch judge dedupe (SPEC §4.4.3). Loss only causes re-judge. */
 class BoundedLru<V> {
@@ -127,11 +138,29 @@ function truncate(text: string, maxBytes: number): string {
 	return `${text.slice(0, Math.max(0, maxBytes - 1))}…`;
 }
 
+/**
+ * Replace protected-file path tokens in a bash command with placeholders (F14),
+ * so e.g. `cat .env` only ever reaches the Judge as a placeholder.
+ */
+function replaceProtectedFileTokens(command: string): string {
+	return command.replace(/[^\s'";|<>]+/g, (token) => {
+		// Strip a leading `--flag=` style prefix concern is unnecessary: tokens
+		// that name a protected file (by basename) become the placeholder.
+		const candidate = token.replace(/^[^A-Za-z0-9_./~-]*([A-Za-z0-9_./~-]+)$/, "$1");
+		return isProtectedFile(candidate) || isProtectedFile(token)
+			? protectedFilePlaceholder(token)
+			: token;
+	});
+}
+
 function summarizeToolCall(
 	toolName: string,
 	input: Record<string, unknown>,
 	maxFieldBytes: number,
 ): string {
+	if ((toolName === "edit" || toolName === "write") && isProtectedFile(input.path)) {
+		return `${toolName} ${protectedFilePlaceholder(input.path)}`;
+	}
 	if (toolName === "edit") {
 		const path = String(input.path ?? "");
 		const edits = Array.isArray(input.edits) ? input.edits : [];
@@ -139,26 +168,27 @@ function summarizeToolCall(
 			const row = edit as { oldText?: unknown; newText?: unknown };
 			return [
 				`edit[${index}]`,
-				`old=${truncate(String(row.oldText ?? ""), maxFieldBytes)}`,
-				`new=${truncate(String(row.newText ?? ""), maxFieldBytes)}`,
+				`old=${redactThenTruncate(String(row.oldText ?? ""), maxFieldBytes)}`,
+				`new=${redactThenTruncate(String(row.newText ?? ""), maxFieldBytes)}`,
 			].join(" ");
 		});
 		// Legacy single oldText/newText shape
 		if (parts.length === 0 && ("oldText" in input || "newText" in input)) {
 			parts.push(
-				`old=${truncate(String(input.oldText ?? ""), maxFieldBytes)}`,
-				`new=${truncate(String(input.newText ?? ""), maxFieldBytes)}`,
+				`old=${redactThenTruncate(String(input.oldText ?? ""), maxFieldBytes)}`,
+				`new=${redactThenTruncate(String(input.newText ?? ""), maxFieldBytes)}`,
 			);
 		}
-		return `edit path=${path}\n${parts.join("\n")}`;
+		return redactSecrets(`edit path=${path}\n${parts.join("\n")}`);
 	}
 	if (toolName === "write") {
-		return `write path=${String(input.path ?? "")}\ncontent=${truncate(String(input.content ?? ""), maxFieldBytes)}`;
+		return `write path=${String(input.path ?? "")}\ncontent=${redactThenTruncate(String(input.content ?? ""), maxFieldBytes)}`;
 	}
 	if (toolName === "bash") {
-		return `bash command=${truncate(String(input.command ?? ""), maxFieldBytes)}`;
+		const command = replaceProtectedFileTokens(redactSecrets(String(input.command ?? "")));
+		return `bash command=${truncate(command, maxFieldBytes)}`;
 	}
-	return `${toolName} ${truncate(JSON.stringify(input), maxFieldBytes)}`;
+	return truncate(redactSecrets(`${toolName} ${JSON.stringify(input)}`), maxFieldBytes);
 }
 
 function extractEditOldTexts(input: Record<string, unknown>): string[] {
@@ -182,6 +212,7 @@ function fileContextAround(
 	readFile: (absolutePath: string) => string | undefined,
 ): string | undefined {
 	if (typeof pathValue !== "string" || !pathValue) return undefined;
+	if (isProtectedFile(pathValue)) return protectedFilePlaceholder(pathValue);
 	const absolute = isAbsolute(pathValue) ? pathValue : resolvePath(cwd, pathValue);
 	const content = readFile(absolute);
 	if (content === undefined) return undefined;
@@ -199,9 +230,9 @@ function fileContextAround(
 	}
 	if (windows.length === 0) {
 		// No match: include a head slice so Judge still sees something.
-		return truncate(lines.slice(0, contextLines * 2).join("\n"), maxFieldBytes);
+		return redactThenTruncate(lines.slice(0, contextLines * 2).join("\n"), maxFieldBytes);
 	}
-	return truncate(windows.join("\n---\n"), maxFieldBytes);
+	return redactThenTruncate(windows.join("\n---\n"), maxFieldBytes);
 }
 
 function defaultReadFile(absolutePath: string): string | undefined {
@@ -243,16 +274,84 @@ function buildJudgePrompt(
 	userGoal: string,
 	tools: readonly JudgedTool[],
 	maxTotalBytes: number,
+	verifySummary?: string,
 ): string {
-	const sections = [
-		`User goal:\n${userGoal}`,
-		"Proposed tool calls:",
-		...tools.map((tool, index) => {
-			const ctx = tool.fileContext ? `\nFile context:\n${tool.fileContext}` : "";
-			return `[${index + 1}] ${tool.toolName} id=${tool.toolCallId}\n${tool.summary}${ctx}`;
-		}),
-	];
-	return truncate(sections.join("\n\n"), maxTotalBytes);
+	// Verification evidence goes right after the goal so it survives budget
+	// trimming; fitSections keeps every <untrusted> block closed (escaping
+	// inflates `<`/`>` so a flat truncate could cut a closing tag).
+	const sections: Array<string | { label: string; text: string }> = [{ label: "user-goal", text: userGoal }];
+	if (verifySummary) sections.push({ label: "recent-verification", text: verifySummary });
+	sections.push("Proposed tool calls:");
+	tools.forEach((tool, index) => {
+		sections.push(`[${index + 1}] ${tool.toolName} id=${tool.toolCallId}`);
+		sections.push({ label: "tool-call", text: tool.summary });
+		if (tool.fileContext) sections.push({ label: "file-context", text: tool.fileContext });
+	});
+	return fitSections(sections, maxTotalBytes);
+}
+
+/** Byte size of a judged piece once wrapped/escaped (used for the batch budget). */
+function judgedPieceBytes(piece: JudgedTool): number {
+	let size = Buffer.byteLength(wrapUntrusted("tool-call", piece.summary), "utf8") + 64;
+	if (piece.fileContext) size += Buffer.byteLength(wrapUntrusted("file-context", piece.fileContext), "utf8");
+	return size;
+}
+
+/** Latest verification-bash result summary from branch messages (F8), or undefined. */
+export function latestVerifySummary(branch: readonly SessionEntry[]): string | undefined {
+	const commandById = new Map<string, string>();
+	for (const entry of branch) {
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		for (const call of toolCallsFromAssistant(entry.message as AssistantMessage)) {
+			if (call.toolName === "bash" && typeof call.arguments.command === "string") {
+				commandById.set(call.toolCallId, call.arguments.command);
+			}
+		}
+	}
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i]!;
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const message = entry.message as unknown as { toolName?: string; toolCallId?: string; content?: unknown };
+		if (message.toolName !== "bash") continue;
+		const command = commandById.get(String(message.toolCallId ?? "")) ?? "";
+		if (!isVerifyCommand(command)) continue;
+		const text =
+			typeof message.content === "string"
+				? message.content
+				: Array.isArray(message.content)
+					? message.content
+							.flatMap((b) => (b && typeof b === "object" && (b as {type?:string}).type === "text" ? [String((b as {text?:unknown}).text ?? "")] : []))
+							.join("\n")
+					: "";
+		return truncate(
+			replaceProtectedFileTokens(redactSecrets(`$ ${command}\n${text}`)),
+			600,
+		);
+	}
+	return undefined;
+}
+
+/**
+ * Shared F8 failMode handling for an unavailable judge (used by runJudge and
+ * by the onToolCall outer catch): each batch kind fails closed independently
+ * when its failMode leg is "closed" (mutatingBash and/or edit present in the
+ * batch). Everything else passes open.
+ */
+function judgeUnavailableOutcome(
+	config: FusionConfig,
+	hasMutatingBash: boolean,
+	hasEdit: boolean,
+): BatchJudgeOutcome {
+	const { mutatingBash, edit } = config.judge.failMode;
+	// Each kind fails closed independently: a mixed batch with
+	// mutatingBash=open but edit=closed must still block on the edit leg.
+	if (hasMutatingBash && mutatingBash === "closed") {
+		return { pass: false, reason: "judge unavailable; mutating bash fail-closed" };
+	}
+	if (hasEdit && edit === "closed") {
+		return { pass: false, reason: "judge unavailable; edit fail-closed" };
+	}
+	return { pass: true, reason: "judge unavailable → pass" };
 }
 
 async function runJudge(options: {
@@ -263,6 +362,8 @@ async function runJudge(options: {
 	appendUsage?: AppendUsageFn;
 	signal?: AbortSignal;
 	prompt: string;
+	hasMutatingBash?: boolean;
+	hasEdit?: boolean;
 }): Promise<BatchJudgeOutcome> {
 	const { config, tier, lookup } = options;
 	const passProbability = config.judge.passProbability;
@@ -300,14 +401,22 @@ async function runJudge(options: {
 			system: JUDGE_SYSTEM,
 			user: options.prompt,
 			timeoutMs,
+			thinkingLevel: judge.resolved.candidate.thinkingLevel,
 		});
 		if (judged) {
 			return { pass: judged.pass, reason: judged.reason || (judged.pass ? "pass" : "rejected") };
 		}
 	}
 
-	// Timeout / exception / parse failure → pass-through (SPEC §4.4.3).
-	return { pass: true, reason: "judge unavailable → pass" };
+	// F8: neither classifier nor judge resolved (unconfigured / no usable
+	// candidate) is *not* a judge failure — never fail closed for it.
+	if (!classifier.ok && !judge.ok) {
+		return { pass: true, reason: "judge unavailable (not configured) → pass" };
+	}
+
+	// F8: judge configured but unavailable (timeout/exception/parse) honours
+	// failMode by batch kind.
+	return judgeUnavailableOutcome(config, options.hasMutatingBash === true, options.hasEdit === true);
 }
 
 /**
@@ -340,6 +449,19 @@ export function createCascadeHandlers(host: CascadeHost) {
 		const assistantMessage = assistantEntry.message as AssistantMessage;
 		const batchKey = assistantEntry.id;
 
+		// F8: batch kind is computed over *all* calls in the batch — including
+		// calls that will be cut by maxTotalBytes — so a truncated mutating
+		// bash still fails closed when the judge is unavailable.
+		const allCallsForKind = toolCallsFromAssistant(assistantMessage);
+		const hasMutatingBashAll = allCallsForKind.some(
+			(call) => call.toolName === "bash" && isJudicableTool(call.toolName, call.arguments, config),
+		);
+		const hasEditAll = allCallsForKind.some(
+			(call) =>
+				(call.toolName === "edit" || call.toolName === "write") &&
+				isJudicableTool(call.toolName, call.arguments, config),
+		);
+
 		let pending = batchCache.get(batchKey);
 		if (!pending) {
 			pending = (async (): Promise<BatchJudgeOutcome> => {
@@ -347,6 +469,7 @@ export function createCascadeHandlers(host: CascadeHost) {
 				const readFile = host.readFile ?? defaultReadFile;
 				const allCalls = toolCallsFromAssistant(assistantMessage);
 				const judged: JudgedTool[] = [];
+				const dropped: JudgedTool[] = [];
 				let total = 0;
 				for (const call of allCalls) {
 					if (!isJudicableTool(call.toolName, call.arguments, config)) continue;
@@ -374,13 +497,25 @@ export function createCascadeHandlers(host: CascadeHost) {
 						summary,
 						fileContext,
 					};
-					const size = summary.length + (fileContext?.length ?? 0);
-					if (total + size > config.judge.maxTotalBytes && judged.length > 0) break;
+					const size = judgedPieceBytes(piece);
+					if (total + size > config.judge.maxTotalBytes && judged.length > 0) {
+						dropped.push(piece);
+						continue;
+					}
 					total += size;
 					judged.push(piece);
 				}
 				if (judged.length === 0) {
 					return { pass: true, reason: "no judicable tools" };
+				}
+				// F8: a mutating bash that did not fit the judge budget is never
+				// executed unreviewed — reject the batch (escalates to a stronger root).
+				const droppedBash = dropped.find((piece) => piece.toolName === "bash");
+				if (droppedBash) {
+					return {
+						pass: false,
+						reason: `mutating bash ${droppedBash.toolCallId} exceeded judge budget (maxTotalBytes); not executed unreviewed`,
+					};
 				}
 
 				const userGoal = lastRealUserText(
@@ -388,7 +523,12 @@ export function createCascadeHandlers(host: CascadeHost) {
 						.filter((entry) => entry.type === "message")
 						.map((entry) => (entry as Extract<SessionEntry, { type: "message" }>).message as Message),
 				);
-				const prompt = buildJudgePrompt(userGoal, judged, config.judge.maxTotalBytes);
+				const prompt = buildJudgePrompt(
+					userGoal,
+					judged,
+					config.judge.maxTotalBytes,
+					latestVerifySummary(branch),
+				);
 				return runJudge({
 					config,
 					tier,
@@ -397,8 +537,14 @@ export function createCascadeHandlers(host: CascadeHost) {
 					appendUsage: host.appendUsage,
 					signal: ctx.signal,
 					prompt,
+					hasMutatingBash: hasMutatingBashAll,
+					hasEdit: hasEditAll,
 				});
-			})().catch((): BatchJudgeOutcome => ({ pass: true, reason: "judge error → pass" }));
+			})().catch(
+				// F8: any error building/running the judge honours failMode for
+				// this batch kind instead of unconditionally passing.
+				(): BatchJudgeOutcome => judgeUnavailableOutcome(config, hasMutatingBashAll, hasEditAll),
+			);
 			batchCache.set(batchKey, pending);
 		}
 
@@ -423,7 +569,6 @@ export function createCascadeHandlers(host: CascadeHost) {
 							.flatMap((block) => (block.type === "text" ? [block.text] : []))
 							.join("\n")
 					: "";
-		// Prefix-only: a result that merely contains the marker (read/grep) is not a rejection.
 		const rejectedText = event.toolResults
 			.map((result) => resultText(result))
 			.find((text) => isRejectedReason(text));
@@ -434,13 +579,10 @@ export function createCascadeHandlers(host: CascadeHost) {
 			}
 			return false;
 		});
-		if (rejectedText === undefined && !blockedViaDetails) return;
 
 		const branch =
 			typeof ctx.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
 		const state = readFusionState(branch);
-		// Only hide drafts while cascade is in the draft phase.
-		if (state && !(state.pattern === "cascade" && state.phase === "draft")) return;
 		const turnKey =
 			state?.turnKey ??
 			resolveTurnKey(
@@ -450,29 +592,109 @@ export function createCascadeHandlers(host: CascadeHost) {
 				branch,
 			);
 
-		const reason = rejectedText ?? `${FUSION_REJECTED_PREFIX} draft rejected`;
+		if (rejectedText !== undefined || blockedViaDetails) {
+			// Only hide drafts while cascade is in the draft phase.
+			if (state && !(state.pattern === "cascade" && state.phase === "draft")) return;
+			const reason = rejectedText ?? `${FUSION_REJECTED_PREFIX} draft rejected`;
+			const entries: SessionBoundaryDraft[] = [
+				{
+					type: "context_edit",
+					targetId: event.messageEntryId,
+					replacement: null,
+				},
+				...event.toolResultEntryIds.map(
+					(targetId): SessionBoundaryDraft => ({
+						type: "context_edit",
+						targetId,
+						replacement: null,
+					}),
+				),
+				{
+					type: "custom",
+					customType: FUSION_ESCALATE_CUSTOM_TYPE,
+					data: { turnKey, reason } satisfies FusionEscalateData,
+				},
+			];
+			return { entries };
+		}
+
+		// F4: verification-bash failures within this turn escalate via fusion-escalate.
+		if (!state || state.pattern !== "cascade" || state.phase !== "draft") return;
+		if (state.allowEscalation === false) return;
+		const config = host.getConfig();
+		const onVerifyFailures = config.escalation.onVerifyFailures;
+		const maxPerTurn = config.escalation.maxPerTurn;
+
+		const existingEscalates = branch.filter(
+			(entry) =>
+				entry.type === "custom" &&
+				entry.customType === FUSION_ESCALATE_CUSTOM_TYPE &&
+				(entry.data as FusionEscalateData | undefined)?.turnKey === turnKey,
+		).length;
+		if (existingEscalates >= maxPerTurn) return;
+
+		const commandById = new Map<string, string>();
+		for (const entry of branch) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			for (const call of toolCallsFromAssistant(entry.message as AssistantMessage)) {
+				if (call.toolName === "bash" && typeof call.arguments.command === "string") {
+					commandById.set(call.toolCallId, call.arguments.command);
+				}
+			}
+		}
+		if (event.message) {
+			for (const call of toolCallsFromAssistant(event.message as AssistantMessage)) {
+				if (call.toolName === "bash" && typeof call.arguments.command === "string") {
+					commandById.set(call.toolCallId, call.arguments.command);
+				}
+			}
+		}
+
+		let start = branch.findIndex((entry) => entry.id === turnKey);
+		if (start < 0) {
+			start = 0;
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i]!;
+				if (entry.type === "message" && entry.message.role === "user") {
+					start = i;
+					break;
+				}
+			}
+		}
+		// The host persists the current assistant/toolResult entries into the
+		// branch before turn_end fires, so the same failure appears both in
+		// branch and in event.toolResults. Dedup by toolCallId (F4 fix).
+		let failures = 0;
+		const countedIds = new Set<string>();
+		const countFailure = (message: { toolName?: string; toolCallId?: string; isError?: boolean }): void => {
+			if (message.toolName !== "bash" || message.isError !== true) return;
+			const id = String(message.toolCallId ?? "");
+			if (id) {
+				if (countedIds.has(id)) return;
+				countedIds.add(id);
+			}
+			if (isVerifyCommand(commandById.get(id) ?? "")) failures++;
+		};
+		for (let i = start; i < branch.length; i++) {
+			const entry = branch[i]!;
+			if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+			countFailure(entry.message as unknown as { toolName?: string; toolCallId?: string; isError?: boolean });
+		}
+		for (const result of event.toolResults) {
+			countFailure(result as unknown as { toolName?: string; toolCallId?: string; isError?: boolean });
+		}
+		if (failures < onVerifyFailures) return;
 
 		const entries: SessionBoundaryDraft[] = [
 			{
-				type: "context_edit",
-				targetId: event.messageEntryId,
-				replacement: null,
-			},
-			...event.toolResultEntryIds.map(
-				(targetId): SessionBoundaryDraft => ({
-					type: "context_edit",
-					targetId,
-					replacement: null,
-				}),
-			),
-			{
 				type: "custom",
 				customType: FUSION_ESCALATE_CUSTOM_TYPE,
-				data: { turnKey, reason } satisfies FusionEscalateData,
+				data: {
+					turnKey,
+					reason: `verification failures ${failures}>=${onVerifyFailures} this turn`,
+				} satisfies FusionEscalateData,
 			},
 		];
-
-		// Do not set continue:true — blocked toolResults already force another request (SPEC §4.4.6).
 		return { entries };
 	}
 

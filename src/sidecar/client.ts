@@ -29,14 +29,35 @@ export type AppendUsageFn = (record: {
 
 export type SidecarRegistry = Pick<
 	ExtensionContext["modelRegistry"],
-	"classify" | "complete"
+	"classify" | "streamSimple"
 >;
 
 export type SidecarClientOptions = {
 	modelRegistry: SidecarRegistry;
 	appendUsage?: AppendUsageFn;
 	signal?: AbortSignal;
+	/** Candidate thinkingLevel to transmit as `reasoning` on streamSimple() (F7). */
+	thinkingLevel?: string;
 };
+
+const STREAM_REASONING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/**
+ * Build streamSimple() options carrying reasoning where the model supports it (F7).
+ * `complete()` ignores the provider-neutral `reasoning` field, so sidecar chat
+ * calls go through `streamSimple(...).result()` instead.
+ */
+export function sidecarStreamOptions(
+	model: { reasoning?: boolean },
+	thinkingLevel: string | undefined,
+	signal: AbortSignal | undefined,
+): Record<string, unknown> {
+	const out: Record<string, unknown> = { signal };
+	if (thinkingLevel && STREAM_REASONING_LEVELS.has(thinkingLevel) && model.reasoning !== false) {
+		out.reasoning = thinkingLevel;
+	}
+	return out;
+}
 
 function withTimeoutSignal(
 	parent: AbortSignal | undefined,
@@ -190,10 +211,13 @@ export async function sidecarCompleteJsonJudge(
 		const messages: Message[] = [
 			{ role: "user", content: options.user, timestamp: Date.now() },
 		];
-		const result = await options.modelRegistry.complete(options.model, {
-			systemPrompt: options.system,
-			messages,
-		}, { signal });
+		const result = await options.modelRegistry
+			.streamSimple(
+				options.model,
+				{ systemPrompt: options.system, messages } as never,
+				sidecarStreamOptions(options.model, options.thinkingLevel, signal) as never,
+			)
+			.result();
 
 		recordUsage(
 			options.appendUsage,
@@ -214,7 +238,7 @@ export async function sidecarCompleteJsonJudge(
 	}
 }
 
-/** Generic complete wrapper for critics (M4); records fusion-critic usage. */
+/** Generic streamSimple wrapper for critics (M4); records fusion-critic usage. */
 export async function sidecarComplete(
 	options: SidecarClientOptions & {
 		model: Model<Api>;
@@ -226,14 +250,16 @@ export async function sidecarComplete(
 ): Promise<AssistantMessage | undefined> {
 	const { signal, cleanup } = withTimeoutSignal(options.signal, options.timeoutMs);
 	try {
-		const result = await options.modelRegistry.complete(
-			options.model,
-			{
-				...(options.system ? { systemPrompt: options.system } : {}),
-				messages: options.messages,
-			},
-			{ signal },
-		);
+		const result = await options.modelRegistry
+			.streamSimple(
+				options.model,
+				{
+					...(options.system ? { systemPrompt: options.system } : {}),
+					messages: options.messages,
+				} as never,
+				sidecarStreamOptions(options.model, options.thinkingLevel, signal) as never,
+			)
+			.result();
 		recordUsage(
 			options.appendUsage,
 			options.usageKind ?? FUSION_CRITIC_USAGE_KIND,

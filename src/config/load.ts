@@ -16,6 +16,7 @@ import {
 	type RoleCandidates,
 	type RolesMap,
 } from "./schema.ts";
+import { inferFamily } from "./family.ts";
 
 const fullChecker = Compile(FusionConfigSchema);
 const partialChecker = Compile(FusionConfigPartialSchema);
@@ -117,6 +118,66 @@ function validateFull(value: unknown, warnings: ConfigWarning[]): FusionConfig {
 	return value;
 }
 
+/** Pure validation warnings for a merged config (F13). */
+export function validateFusionConfig(config: FusionConfig): ConfigWarning[] {
+	const warnings: ConfigWarning[] = [];
+	const push = (message: string) => warnings.push({ layer: "merge", message });
+	const intents = ["chat", "edit", "multi_file", "architecture", "debug"] as const;
+	for (const tier of ["standard", "high", "max"] as const) {
+		for (const intent of intents) {
+			const rows = config.decisionTable.filter((r) => r.tier === tier && r.intent === intent);
+			if (rows.length === 0) {
+				push(`missing decision row tier=${tier} intent=${intent}`);
+				continue;
+			}
+			// F13: coverage is judged against verifiable branches — a wildcard
+			// row or both exact rows cover the combo; a single exact row warns
+			// about the missing verifiable branch specifically.
+			const hasWildcard = rows.some((r) => r.verifiable === undefined);
+			if (hasWildcard) continue;
+			const hasTrue = rows.some((r) => r.verifiable === true);
+			const hasFalse = rows.some((r) => r.verifiable === false);
+			if (hasTrue && !hasFalse) {
+				push(`missing decision row tier=${tier} intent=${intent} verifiable=false`);
+			} else if (hasFalse && !hasTrue) {
+				push(`missing decision row tier=${tier} intent=${intent} verifiable=true`);
+			}
+		}
+		// Unreachable rows mirror findDecisionRow: exact verifiable rows are
+		// preferred over wildcards regardless of order, so a wildcard before an
+		// exact row does NOT shadow it. Only a second row with the same
+		// (intent, verifiable) specificity is unreachable (find returns the first).
+		const seenExact = new Set<string>();
+		const seenWildcard = new Set<string>();
+		for (const row of config.decisionTable.filter((r) => r.tier === tier)) {
+			if (row.verifiable === undefined) {
+				if (seenWildcard.has(row.intent)) {
+					push(`unreachable decision row tier=${tier} intent=${row.intent} verifiable=undefined`);
+				}
+				seenWildcard.add(row.intent);
+				continue;
+			}
+			const key = `${row.intent}/${String(row.verifiable)}`;
+			if (seenExact.has(key)) push(`unreachable decision row tier=${tier} intent=${row.intent} verifiable=${String(row.verifiable)}`);
+			seenExact.add(key);
+		}
+		for (const role of FusionRoles) {
+			const list = getRoleCandidates(config, tier, role);
+			const keys = list.map((c) => `${c.provider}/${c.id}`);
+			if (new Set(keys).size !== keys.length) push(`duplicate candidates role=${role} tier=${tier}`);
+		}
+		const critics = getRoleCandidates(config, tier, "critics");
+		const roots = [...getRoleCandidates(config, tier, "root_workhorse"), ...getRoleCandidates(config, tier, "root_heavy")];
+		const rootFamilies = new Set(roots.map((c) => inferFamily(c)));
+		for (const critic of critics) {
+			if (rootFamilies.has(inferFamily(critic))) {
+				push(`critic ${critic.provider}/${critic.id} shares family with root on tier=${tier}`);
+			}
+		}
+	}
+	return warnings;
+}
+
 /**
  * Load layered fusion config:
  * builtin default-policies < user getAgentDir()/fusion.json < trusted project cwd/${CONFIG_DIR_NAME}/fusion.json
@@ -179,6 +240,10 @@ export function loadFusionConfig(options: LoadFusionConfigOptions = {}): LoadedF
 		}
 	}
 
+	for (const w of validateFusionConfig(merged)) {
+		warnings.push(w);
+		options.notify?.(w.message, "warning");
+	}
 	return { config: merged, layers, warnings, paths, overlays };
 }
 

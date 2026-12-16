@@ -24,11 +24,6 @@
   },
   "tiers": {
     "standard": {
-      "patterns": [
-        "single",
-        "cascade"
-      ],
-      "maxEscalation": "root_workhorse",
       "roles": {
         "drafter": [
           {
@@ -66,12 +61,6 @@
       }
     },
     "high": {
-      "patterns": [
-        "single",
-        "cascade",
-        "critique"
-      ],
-      "maxEscalation": "root_heavy",
       "roles": {
         "drafter": [
           {
@@ -124,12 +113,6 @@
       }
     },
     "max": {
-      "patterns": [
-        "single",
-        "cascade",
-        "critique"
-      ],
-      "maxEscalation": "root_heavy",
       "roles": {
         "drafter": [
           {
@@ -190,8 +173,5 @@
         ]
       }
     }
-  },
-  "critique": {
-    "maxCritics": 2
   }
 }

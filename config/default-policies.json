@@ -24,7 +24,10 @@
   },
   "tiers": {
     "standard": {
-      "patterns": ["single", "cascade"],
+      "patterns": [
+        "single",
+        "cascade"
+      ],
       "maxEscalation": "root_workhorse",
       "autoCritique": {
         "enabled": false
@@ -66,11 +69,18 @@
       }
     },
     "high": {
-      "patterns": ["single", "cascade", "critique"],
+      "patterns": [
+        "single",
+        "cascade",
+        "critique"
+      ],
       "maxEscalation": "root_heavy",
       "autoCritique": {
         "enabled": true,
-        "intents": ["architecture", "multi_file"],
+        "intents": [
+          "architecture",
+          "multi_file"
+        ],
         "onConsecutiveFailures": 2
       },
       "roles": {
@@ -125,11 +135,19 @@
       }
     },
     "max": {
-      "patterns": ["single", "cascade", "critique"],
+      "patterns": [
+        "single",
+        "cascade",
+        "critique"
+      ],
       "maxEscalation": "root_heavy",
       "autoCritique": {
         "enabled": true,
-        "intents": ["multi_file", "architecture", "debug"]
+        "intents": [
+          "multi_file",
+          "architecture",
+          "debug"
+        ]
       },
       "roles": {
         "drafter": [
@@ -193,50 +211,182 @@
     }
   },
   "classifier": {
-    "timeoutMs": 4000
+    "timeoutMs": 4000,
+    "contextUserMessages": 3
   },
   "cascade": {
-    "maxContextTokens": 40000
+    "maxContextTokens": 40000,
+    "compactionRole": "root_workhorse"
   },
   "judge": {
     "passProbability": 0.6,
-    "tools": ["edit", "write"],
+    "tools": [
+      "edit",
+      "write"
+    ],
     "bashMutatingPatterns": [
       "rm\\s",
-      "git\\s+(push|reset|checkout)",
-      ">\\s*\\S",
+      "git\\s+(push|reset|checkout|commit|clean)",
+      "(?:^|[\\s;|&\\w./])(?:\\d*>>?|&>)\\s*(?!/dev/null(?:\\s|$|[;|&]))(?!&|=)[^\\s&|;<>]+",
       "mv\\s",
-      "sed\\s+-i"
+      "sed\\s+-i",
+      "npm\\s+publish",
+      "(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+)?(sh|bash)\\b",
+      "chmod\\s",
+      "chown\\s",
+      "kill\\s"
     ],
     "contextLines": 30,
     "maxFieldBytes": 8192,
     "maxTotalBytes": 24576,
-    "timeoutMs": 8000
+    "timeoutMs": 8000,
+    "failMode": {
+      "mutatingBash": "closed",
+      "edit": "open"
+    }
   },
   "critique": {
     "maxCritics": 2,
     "timeoutMs": 20000,
     "maxInputBytes": 32768,
-    "maxFeedbackChars": 2000
+    "maxFeedbackChars": 2000,
+    "minSeverity": "med"
   },
   "cache": {
-    "defaultTtlSeconds": 300
+    "defaultTtlSeconds": 300,
+    "forceSwitchIntents": [
+      "debug",
+      "architecture"
+    ]
   },
   "decisionTable": [
-    { "tier": "standard", "intent": "chat", "pattern": "single", "allowEscalation": false },
-    { "tier": "standard", "intent": "edit", "pattern": "cascade", "allowEscalation": true },
-    { "tier": "standard", "intent": "multi_file", "pattern": "cascade", "allowEscalation": true },
-    { "tier": "standard", "intent": "architecture", "pattern": "cascade", "allowEscalation": true },
-    { "tier": "standard", "intent": "debug", "pattern": "cascade", "allowEscalation": true },
-    { "tier": "high", "intent": "chat", "pattern": "single", "allowEscalation": false },
-    { "tier": "high", "intent": "edit", "pattern": "cascade", "allowEscalation": true },
-    { "tier": "high", "intent": "multi_file", "pattern": "critique", "allowEscalation": true },
-    { "tier": "high", "intent": "architecture", "pattern": "critique", "allowEscalation": true },
-    { "tier": "high", "intent": "debug", "pattern": "critique", "allowEscalation": true },
-    { "tier": "max", "intent": "chat", "pattern": "single", "allowEscalation": false },
-    { "tier": "max", "intent": "edit", "pattern": "cascade", "allowEscalation": true },
-    { "tier": "max", "intent": "multi_file", "pattern": "critique", "allowEscalation": true },
-    { "tier": "max", "intent": "architecture", "pattern": "critique", "allowEscalation": true },
-    { "tier": "max", "intent": "debug", "pattern": "critique", "allowEscalation": true }
-  ]
+    {
+      "tier": "standard",
+      "intent": "chat",
+      "pattern": "single",
+      "allowEscalation": false
+    },
+    {
+      "tier": "standard",
+      "intent": "edit",
+      "verifiable": true,
+      "pattern": "cascade",
+      "allowEscalation": true
+    },
+    {
+      "tier": "standard",
+      "intent": "edit",
+      "verifiable": false,
+      "pattern": "single",
+      "allowEscalation": false
+    },
+    {
+      "tier": "standard",
+      "intent": "multi_file",
+      "pattern": "cascade",
+      "allowEscalation": true
+    },
+    {
+      "tier": "standard",
+      "intent": "architecture",
+      "pattern": "cascade",
+      "allowEscalation": true
+    },
+    {
+      "tier": "standard",
+      "intent": "debug",
+      "pattern": "cascade",
+      "allowEscalation": true
+    },
+    {
+      "tier": "high",
+      "intent": "chat",
+      "pattern": "single",
+      "allowEscalation": false
+    },
+    {
+      "tier": "high",
+      "intent": "edit",
+      "verifiable": true,
+      "pattern": "cascade",
+      "allowEscalation": true
+    },
+    {
+      "tier": "high",
+      "intent": "edit",
+      "verifiable": false,
+      "pattern": "single",
+      "allowEscalation": false
+    },
+    {
+      "tier": "high",
+      "intent": "multi_file",
+      "pattern": "critique",
+      "allowEscalation": true
+    },
+    {
+      "tier": "high",
+      "intent": "architecture",
+      "pattern": "critique",
+      "allowEscalation": true
+    },
+    {
+      "tier": "high",
+      "intent": "debug",
+      "pattern": "critique",
+      "allowEscalation": true
+    },
+    {
+      "tier": "max",
+      "intent": "chat",
+      "pattern": "single",
+      "allowEscalation": false
+    },
+    {
+      "tier": "max",
+      "intent": "edit",
+      "verifiable": true,
+      "pattern": "cascade",
+      "allowEscalation": true
+    },
+    {
+      "tier": "max",
+      "intent": "edit",
+      "verifiable": false,
+      "pattern": "single",
+      "allowEscalation": false
+    },
+    {
+      "tier": "max",
+      "intent": "multi_file",
+      "pattern": "critique",
+      "allowEscalation": true
+    },
+    {
+      "tier": "max",
+      "intent": "architecture",
+      "pattern": "critique",
+      "allowEscalation": true
+    },
+    {
+      "tier": "max",
+      "intent": "debug",
+      "pattern": "critique",
+      "allowEscalation": true
+    }
+  ],
+  "escalation": {
+    "onVerifyFailures": 2,
+    "maxPerTurn": 1
+  },
+  "retry": {
+    "sameModelAttempts": 1,
+    "cooldownMs": 60000
+  },
+  "thinking": {
+    "byIntent": {}
+  },
+  "budget": {
+    "maxSidecarCostPerTurnUsd": 0
+  }
 }
