@@ -278,20 +278,32 @@ export async function resolveRole(
  * root_workhorse → root_heavy → previous → throw.
  */
 /**
- * Resolve with cooldown options; if every candidate is cooled/skipped, retry
- * without them so a sole cooled candidate can still serve (cooldown prefers
- * a healthy alternative, it never leaves routing with no model).
+ * Resolve the first role (in order) that has a healthy candidate; only when
+ * *every* role's candidates are cooled, retry the same order without cooldown.
+ * Cooldown therefore prefers a healthy model in another role (e.g. root_heavy
+ * while root_workhorse is cooling) over a cooled one in the preferred role.
  */
-async function resolveRoleWithCooldownFallback(
+async function resolveFirstRoleCooldownAware(
 	config: FusionConfig,
 	tier: FusionTier,
-	role: FusionRoles,
+	roles: readonly FusionRoles[],
 	lookup: AvailabilityLookup,
 	options?: ResolveRoleOptions,
-): Promise<RoleResolution> {
-	const first = await resolveRole(config, tier, role, lookup, options);
-	if (first.ok || !options?.branch) return first;
-	return resolveRole(config, tier, role, lookup);
+): Promise<{ resolved?: ResolvedCandidate; reasons: string[] }> {
+	const reasons: string[] = [];
+	for (const role of roles) {
+		const result = await resolveRole(config, tier, role, lookup, options);
+		if (result.ok) return { resolved: result.resolved, reasons };
+		reasons.push(`${role}: ${result.reason}`);
+	}
+	if (options?.branch) {
+		const relaxed: ResolveRoleOptions = { ...options, branch: undefined };
+		for (const role of roles) {
+			const result = await resolveRole(config, tier, role, lookup, relaxed);
+			if (result.ok) return { resolved: result.resolved, reasons };
+		}
+	}
+	return { reasons };
 }
 
 export async function resolveRootModel(
@@ -301,11 +313,8 @@ export async function resolveRootModel(
 	previous?: ModelCandidate | null,
 	options?: ResolveRoleOptions,
 ): Promise<ResolvedCandidate> {
-	const workhorse = await resolveRoleWithCooldownFallback(config, tier, "root_workhorse", lookup, options);
-	if (workhorse.ok) return workhorse.resolved;
-
-	const heavy = await resolveRoleWithCooldownFallback(config, tier, "root_heavy", lookup, options);
-	if (heavy.ok) return heavy.resolved;
+	const first = await resolveFirstRoleCooldownAware(config, tier, ["root_workhorse", "root_heavy"], lookup, options);
+	if (first.resolved) return first.resolved;
 
 	if (previous) {
 		const available = await availableKeys("root_workhorse", lookup);
@@ -319,12 +328,13 @@ export async function resolveRootModel(
 
 	throw new Error(
 		`fusion/${tier}: no usable root_workhorse or root_heavy model. Configure fusion.json with available chat models. ` +
-			`workhorse: ${workhorse.ok ? "ok" : workhorse.reason}; heavy: ${heavy.ok ? "ok" : heavy.reason}`,
+			first.reasons.join("; "),
 	);
 }
 
 /**
- * Escalation target: prefer root_heavy, fall back to root_workhorse when heavy missing (SPEC §5.1).
+ * Escalation target: prefer root_heavy, fall back to root_workhorse when heavy
+ * missing or cooling (SPEC §5.1).
  */
 export async function resolveEscalationTarget(
 	config: FusionConfig,
@@ -335,15 +345,8 @@ export async function resolveEscalationTarget(
 ): Promise<ResolvedCandidate | undefined> {
 	// F3: allowEscalation=false caps the target at root_workhorse (and tier max below).
 	const max = allowEscalation === false ? "root_workhorse" : config.tiers[tier].maxEscalation;
-	if (max === "root_heavy") {
-		const heavy = await resolveRoleWithCooldownFallback(config, tier, "root_heavy", lookup, options);
-		if (heavy.ok) return heavy.resolved;
-		const workhorse = await resolveRoleWithCooldownFallback(config, tier, "root_workhorse", lookup, options);
-		if (workhorse.ok) return workhorse.resolved;
-		return undefined;
-	}
-	const workhorse = await resolveRoleWithCooldownFallback(config, tier, "root_workhorse", lookup, options);
-	return workhorse.ok ? workhorse.resolved : undefined;
+	const roles: FusionRoles[] = max === "root_heavy" ? ["root_heavy", "root_workhorse"] : ["root_workhorse"];
+	return (await resolveFirstRoleCooldownAware(config, tier, roles, lookup, options)).resolved;
 }
 
 /**

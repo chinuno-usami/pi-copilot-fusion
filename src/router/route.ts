@@ -76,7 +76,10 @@ function pickThinking(
 	if (override) return override as ModelThinkingLevel;
 	// F7: optional thinking.byIntent mapping (default {} = disabled). Cache-hot guard
 	// is applied by callers on user turns; here we only read the configured mapping.
-	const byIntent = config?.thinking?.byIntent?.[intent ?? ""] as ThinkingLevels | undefined;
+	// Model-switching paths (escalate / retry-switch) pass config and fall back
+	// to the turn's persisted intent — the cache is cold there anyway.
+	const effectiveIntent = intent ?? request.state?.intent;
+	const byIntent = config?.thinking?.byIntent?.[effectiveIntent ?? ""] as ThinkingLevels | undefined;
 	if (byIntent) return byIntent as ModelThinkingLevel;
 	return request.thinkingLevel;
 }
@@ -235,7 +238,7 @@ async function routeEscalated(
 		return routeResult(
 			request,
 			asChatModel(root.model),
-			pickThinking(request, root.candidate),
+			pickThinking(request, root.candidate, config),
 			nextState,
 		);
 	}
@@ -250,7 +253,7 @@ async function routeEscalated(
 	return routeResult(
 		request,
 		asChatModel(target.model),
-		pickThinking(request, target.candidate),
+		pickThinking(request, target.candidate, config),
 		nextState,
 	);
 }
@@ -421,7 +424,7 @@ export function createRoute(tier: FusionTier, options: CreateRouteOptions) {
 				}
 				if (best) {
 					const baseState: FusionState = request.state ?? { pattern: "single", phase: "root" };
-					return routeResult(request, best.model, pickThinking(request, best.candidate), {
+					return routeResult(request, best.model, pickThinking(request, best.candidate, config), {
 						...baseState,
 						root: { provider: best.candidate.provider, id: best.candidate.id },
 						retryAttempts: 0,
@@ -462,7 +465,7 @@ export function createRoute(tier: FusionTier, options: CreateRouteOptions) {
 				return routeResult(
 					request,
 					asChatModel(next.resolved.model),
-					pickThinking(request, next.resolved.candidate),
+					pickThinking(request, next.resolved.candidate, config),
 					{
 						...baseState,
 						root: { provider: next.resolved.candidate.provider, id: next.resolved.candidate.id },
@@ -472,11 +475,20 @@ export function createRoute(tier: FusionTier, options: CreateRouteOptions) {
 				);
 			}
 			const root = await resolveRootModel(config, tier, lookup, previousCandidate(request), cooldownOpts);
+			// Clear the retry streak so a later failure starts a fresh budget.
+			const fallbackState: FusionState | undefined = request.state
+				? {
+						...request.state,
+						root: { provider: root.candidate.provider, id: root.candidate.id },
+						retryAttempts: 0,
+						retryKey: `${root.candidate.provider}/${root.candidate.id}`,
+					}
+				: undefined;
 			return routeResult(
 				request,
 				asChatModel(root.model),
-				pickThinking(request, root.candidate),
-				undefined,
+				pickThinking(request, root.candidate, config),
+				fallbackState,
 			);
 		}
 
@@ -546,11 +558,18 @@ export function createRoute(tier: FusionTier, options: CreateRouteOptions) {
 		}
 
 		if (request.reason === "continuation" && request.previous) {
+			// A continuation means the previous request succeeded: reset the
+			// same-model retry budget so a later transient failure in this long
+			// agent turn still gets its same-model retry (keeps the cache).
+			const resetState: FusionState | undefined =
+				request.state && (request.state.retryAttempts ?? 0) > 0
+					? { ...request.state, retryAttempts: 0 }
+					: undefined;
 			return routeResult(
 				request,
 				request.previous.model,
 				request.previous.thinkingLevel ?? request.thinkingLevel,
-				undefined,
+				resetState,
 			);
 		}
 

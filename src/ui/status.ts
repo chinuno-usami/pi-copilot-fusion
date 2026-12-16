@@ -36,6 +36,38 @@ export function statsFromContext(
 }
 
 /**
+ * Full stats are O(branch) with several passes; turn_end fires once per tool
+ * round, so recompute the savings summary at most every STATS_REFRESH_MS per
+ * session (or when the session / tier pricing context changes).
+ */
+const STATS_REFRESH_MS = 5_000;
+const savingsCache = new Map<string, { atMs: number; cost?: StatusCostContext; text: string }>();
+
+function cachedSavings(
+	ctx: ExtensionContext,
+	branch: Parameters<typeof computeFusionStats>[0]["branch"],
+	cost: StatusCostContext | undefined,
+	nowMs = Date.now(),
+): string {
+	const sessionId =
+		(ctx.sessionManager as { getSessionId?: () => string } | undefined)?.getSessionId?.() ?? "";
+	const key = `${sessionId}\u0000${ctx.model?.id ?? ""}`;
+	const hit = savingsCache.get(key);
+	if (hit && hit.cost === cost && nowMs - hit.atMs < STATS_REFRESH_MS) return hit.text;
+	const text = formatSavingsSummary(
+		computeFusionStats({
+			branch,
+			rootHeavyCost: cost?.rootHeavyCost,
+			rootWorkhorseCost: cost?.rootWorkhorseCost,
+			getModelCost: cost?.getModelCost,
+		}),
+	);
+	if (savingsCache.size > 16) savingsCache.clear();
+	savingsCache.set(key, { atMs: nowMs, cost, text });
+	return text;
+}
+
+/**
  * Refresh or clear the `fusion` status footer.
  * Call after turn_end and /fusion commands — never from route().
  */
@@ -53,13 +85,7 @@ export function refreshFusionStatus(
 	const branch =
 		typeof ctx.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
 	const state = readFusionState(branch);
-	const report = computeFusionStats({
-		branch,
-		rootHeavyCost: cost?.rootHeavyCost,
-		rootWorkhorseCost: cost?.rootWorkhorseCost,
-		getModelCost: cost?.getModelCost,
-	});
-	const savings = formatSavingsSummary(report);
+	const savings = cachedSavings(ctx, branch, cost);
 
 	if (state) {
 		const root = state.root ? candidateKey(state.root.provider, state.root.id) : "?";
@@ -83,13 +109,15 @@ export function formatStatusReport(
 	const branch =
 		typeof ctx.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
 	const state = readFusionState(branch);
-	const report = computeFusionStats({
-		branch,
-		rootHeavyCost: cost?.rootHeavyCost,
-		rootWorkhorseCost: cost?.rootWorkhorseCost,
-		getModelCost: cost?.getModelCost,
-	});
-	const savings = formatSavingsSummary(report);
+	// Explicit command: always fresh (no throttle cache).
+	const savings = formatSavingsSummary(
+		computeFusionStats({
+			branch,
+			rootHeavyCost: cost?.rootHeavyCost,
+			rootWorkhorseCost: cost?.rootWorkhorseCost,
+			getModelCost: cost?.getModelCost,
+		}),
+	);
 
 	if (!state) {
 		return [

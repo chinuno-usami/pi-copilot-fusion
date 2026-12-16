@@ -10,6 +10,7 @@ import type { FusionConfig } from "../src/config/schema.ts";
 import {
 	cooledCandidateKeys,
 	resolveEscalationTarget,
+	resolveRootModel,
 	resolveRole,
 	type AvailabilityLookup,
 } from "../src/router/availability.ts";
@@ -1943,5 +1944,137 @@ describe("review follow-ups (round 3)", () => {
 		for (const name of ["keys.ts", "key.md", "credentials.ts", "environment.ts"]) {
 			expect(isProtectedFile(name), name).toBe(false);
 		}
+	});
+});
+
+describe("review follow-ups (round 4)", () => {
+	const now = Date.now();
+	const cooled = (id: string): SessionEntry[] => [
+		customEntry("c1", null, "fusion-retry", { provider: "kiro", id, failedAtMs: now - 2000, errorKind: "overloaded" }),
+		customEntry("c2", "c1", "fusion-retry", { provider: "kiro", id, failedAtMs: now - 1000, errorKind: "overloaded" }),
+	];
+	const opts = (branch: SessionEntry[]) => ({ branch, cooldownMs: 60_000, failureThreshold: 2, nowMs: now });
+
+	it("[F5] cooled root_workhorse falls back to a healthy root_heavy (cross-role)", async () => {
+		const config = standardConfig();
+		const lk = lookup([workhorse, heavy, drafter, judgeM]);
+		const root = await resolveRootModel(config, "high", lk, null, opts(cooled("claude-sonnet-4-5")));
+		expect(root.candidate.id).toBe("claude-opus-4-5");
+		// All roots cooled → still serve (relaxed pass keeps role order).
+		const all = [...cooled("claude-sonnet-4-5"), ...cooled("claude-opus-4-5").map((e, i) => ({ ...e, id: `h${i}` }) as SessionEntry)];
+		expect((await resolveRootModel(config, "high", lk, null, opts(all))).candidate.id).toBe("claude-sonnet-4-5");
+		// Escalation: cooled heavy → healthy workhorse.
+		const target = await resolveEscalationTarget(config, "high", lk, true, opts(cooled("claude-opus-4-5")));
+		expect(target?.candidate.id).toBe("claude-sonnet-4-5");
+	});
+
+	it("[F8] judge.tools including bash judges every bash; patterns [] without bash disables it", async () => {
+		const run = async (judge: Record<string, unknown>, command: string) => {
+			const config = standardConfig({ judge });
+			const classify = vi.fn(async () => ({ answers: { pass: { type: "bool", probability: 0.99 } } }));
+			const handlers = createCascadeHandlers({
+				getConfig: () => config,
+				getTier: () => "standard",
+				getLookup: () => lookup([workhorse, heavy, drafter, judgeM]),
+				readFile: () => "",
+			});
+			const branch: SessionEntry[] = [
+				messageEntry("u1", null, userMsg("x")),
+				stateEntry("s1", "u1", { pattern: "cascade", phase: "draft", turnKey: "u1" }),
+				messageEntry("a1", "s1", assistantMsg([{ id: "b1", name: "bash", arguments: { command } }])),
+			];
+			await handlers.onToolCall(
+				{ type: "tool_call", toolName: "bash", toolCallId: "b1", input: { command } } as never,
+				fakeCtx(branch, { classify, streamSimple: vi.fn() }),
+			);
+			return classify.mock.calls.length;
+		};
+		expect(await run({ tools: ["edit", "write"] }, "ls -la")).toBe(0);
+		expect(await run({ tools: ["edit", "write", "bash"] }, "ls -la")).toBeGreaterThan(0);
+		expect(await run({ tools: ["edit", "write"], bashMutatingPatterns: [] }, "rm -rf build")).toBe(0);
+	});
+
+	it("[F5] continuation after a successful same-model retry resets the retry budget", async () => {
+		const config = standardConfig();
+		const lk = lookup([workhorse, heavy, drafter, judgeM]);
+		const route = createRoute("standard", { getConfig: () => config, getLookup: () => lk, getBranch: () => [] });
+		const state: FusionState = {
+			pattern: "single", phase: "root", turnKey: "u1",
+			root: { provider: "kiro", id: "claude-sonnet-4-5" }, retryAttempts: 1, retryKey: "kiro/claude-sonnet-4-5",
+		};
+		const cont = await route(
+			{
+				reason: "continuation", model: chatModel("fusion", "standard") as never, thinkingLevel: "medium",
+				messages: [userMsg("x")], previous: { model: workhorse as never, thinkingLevel: "medium" }, state,
+			} as never,
+			fakeCtx([]),
+		);
+		expect(cont.model.id).toBe("claude-sonnet-4-5");
+		expect(cont.state?.retryAttempts).toBe(0);
+		// Next transient failure gets a same-model retry again.
+		const retry = await route(
+			{
+				reason: "retry", model: chatModel("fusion", "standard") as never, thinkingLevel: "medium",
+				messages: [userMsg("x")], state: cont.state,
+				failed: { model: workhorse as never, thinkingLevel: "medium", message: { role: "assistant", stopReason: "error", errorMessage: "529 overloaded" } },
+			} as never,
+			fakeCtx([]),
+		);
+		expect(retry.model.id).toBe("claude-sonnet-4-5");
+		expect(retry.state?.retryAttempts).toBe(1);
+	});
+
+	it("[F7] thinking.byIntent applies on escalation (model switch) using the turn intent", async () => {
+		const config = standardConfig({ thinking: { byIntent: { debug: "high" } } });
+		const lk = lookup([workhorse, heavy, drafter, judgeM]);
+		const branch: SessionEntry[] = [
+			messageEntry("u1", null, userMsg("fix the failing test")),
+			stateEntry("s1", "u1", { pattern: "cascade", phase: "escalate", turnKey: "u1", intent: "debug" }),
+		];
+		const route = createRoute("high", { getConfig: () => config, getLookup: () => lk, getBranch: () => branch });
+		const result = await route(
+			{
+				reason: "continuation", model: chatModel("fusion", "high") as never, thinkingLevel: "medium",
+				messages: [userMsg("fix the failing test")],
+				state: { pattern: "cascade", phase: "escalate", turnKey: "u1", intent: "debug" },
+			} as never,
+			fakeCtx(branch),
+		);
+		expect(result.model.id).toBe("claude-opus-4-5");
+		expect(result.thinkingLevel).toBe("high");
+	});
+
+	it("[F13] critique degrade warning is shown once per session+reason", async () => {
+		const config = standardConfig();
+		const lk = lookup([workhorse, heavy]);
+		const branch: SessionEntry[] = [
+			messageEntry("u1", null, userMsg("refactor")),
+			stateEntry("s1", "u1", { pattern: "critique", phase: "root", turnKey: "u1", root: { provider: "kiro", id: "claude-sonnet-4-5" } }),
+			messageEntry("a1", "s1", assistantMsg([{ id: "t1", name: "edit", arguments: { path: "src/a.ts", edits: [{ oldText: "a", newText: "b" }] } }])),
+			messageEntry("r1", "a1", toolResultMsg("t1", "edit", false)),
+		];
+		const handlers = createCritiqueHandlers({ getConfig: () => config, getTier: () => "high", getLookup: () => lk });
+		const notify = vi.fn();
+		const ctx = {
+			...fakeCtx(branch, { getAvailable: () => lk.getAvailableChat(), find: lk.findChat }),
+			hasUI: true,
+			ui: { notify },
+			sessionManager: { getBranch: () => branch, getSessionId: () => "sess-1" },
+		} as unknown as ExtensionContext;
+		const event = { type: "agent_before_settle", outcome: "completed", entries: [], continue: false, context: {} } as never;
+		await handlers.onBeforeSettle(event, ctx);
+		await handlers.onBeforeSettle(event, ctx);
+		expect(notify).toHaveBeenCalledTimes(1);
+	});
+
+	it("[F8] nested tool calls return before reading the branch", async () => {
+		const getBranch = vi.fn(() => []);
+		const handlers = createCascadeHandlers({ getConfig: () => standardConfig(), getTier: () => "standard" });
+		const result = await handlers.onToolCall(
+			{ type: "tool_call", toolName: "bash", toolCallId: "n1", parentToolCallId: "p1", input: { command: "rm -rf x" } } as never,
+			{ ...fakeCtx([]), sessionManager: { getBranch } } as unknown as ExtensionContext,
+		);
+		expect(result).toBeUndefined();
+		expect(getBranch).not.toHaveBeenCalled();
 	});
 });

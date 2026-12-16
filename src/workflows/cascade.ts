@@ -118,9 +118,10 @@ function isJudicableTool(
 		return tools.includes(toolName);
 	}
 	if (toolName === "bash") {
-		if (!tools.includes("bash")) {
-			// Still judge bash when it matches mutating patterns (SPEC §4.4.3).
-		}
+		// Listing "bash" in judge.tools judges every bash call; otherwise only
+		// commands matching bashMutatingPatterns are judged (SPEC §4.4.3).
+		// Set bashMutatingPatterns: [] (and omit "bash") to never judge bash.
+		if (tools.includes("bash")) return true;
 		const command = typeof input.command === "string" ? input.command : "";
 		return config.judge.bashMutatingPatterns.some((pattern) => {
 			try {
@@ -431,6 +432,9 @@ export function createCascadeHandlers(host: CascadeHost) {
 		event: ToolCallEvent,
 		ctx: ExtensionContext,
 	): Promise<ToolCallEventResult | void> {
+		// Nested tool calls are not part of the drafter transcript batch —
+		// bail out before any O(branch) work.
+		if (event.parentToolCallId) return;
 		const tier = host.getTier(ctx);
 		if (!tier) return;
 
@@ -441,29 +445,27 @@ export function createCascadeHandlers(host: CascadeHost) {
 
 		const config = host.getConfig();
 		const input = ("input" in event ? event.input : {}) as Record<string, unknown>;
-		// Nested tool calls are not part of the drafter transcript batch.
-		if (event.parentToolCallId) return;
 
 		const assistantEntry = lastAssistantEntry(branch);
 		if (!assistantEntry || assistantEntry.type !== "message") return;
 		const assistantMessage = assistantEntry.message as AssistantMessage;
 		const batchKey = assistantEntry.id;
 
-		// F8: batch kind is computed over *all* calls in the batch — including
-		// calls that will be cut by maxTotalBytes — so a truncated mutating
-		// bash still fails closed when the judge is unavailable.
-		const allCallsForKind = toolCallsFromAssistant(assistantMessage);
-		const hasMutatingBashAll = allCallsForKind.some(
-			(call) => call.toolName === "bash" && isJudicableTool(call.toolName, call.arguments, config),
-		);
-		const hasEditAll = allCallsForKind.some(
-			(call) =>
-				(call.toolName === "edit" || call.toolName === "write") &&
-				isJudicableTool(call.toolName, call.arguments, config),
-		);
-
 		let pending = batchCache.get(batchKey);
 		if (!pending) {
+			// F8: batch kind is computed over *all* calls in the batch — including
+			// calls that will be cut by maxTotalBytes — so a truncated mutating
+			// bash still fails closed when the judge is unavailable. Computed once
+			// per batch (siblings reuse the cached outcome).
+			const allCallsForKind = toolCallsFromAssistant(assistantMessage);
+			const hasMutatingBashAll = allCallsForKind.some(
+				(call) => call.toolName === "bash" && isJudicableTool(call.toolName, call.arguments, config),
+			);
+			const hasEditAll = allCallsForKind.some(
+				(call) =>
+					(call.toolName === "edit" || call.toolName === "write") &&
+					isJudicableTool(call.toolName, call.arguments, config),
+			);
 			pending = (async (): Promise<BatchJudgeOutcome> => {
 				const lookup = host.getLookup?.(ctx) ?? lookupFromRegistry(ctx.modelRegistry);
 				const readFile = host.readFile ?? defaultReadFile;

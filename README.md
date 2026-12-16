@@ -29,7 +29,7 @@ npm run check   # tsc --noEmit
 npm test        # vitest run
 ```
 
-要求 Node.js >= 22。
+要求 Node.js >= 22、pi >= 1.8（依赖 `registerVirtualModel` 与 `agent_before_settle`）。宿主包按 pi packages 规范以 `"*"` 声明为 peerDependencies，不打包。
 
 ## 配置（fusion.json）
 

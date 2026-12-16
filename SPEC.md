@@ -355,7 +355,7 @@ type FusionState = {
 | `cascade.maxContextTokens` | 40000 | 上下文超过此值且重模型缓存热时不启用 cascade |
 | `cascade.compactionRole` | `root_workhorse` | `direct` 请求走的角色（F12） |
 | `judge.passProbability` | 0.6 | classifier `bool` 通过线 |
-| `judge.tools` | `["edit","write"]` | 另加 `bash` 变更型命令 |
+| `judge.tools` | `["edit","write"]` | 不含 `bash` 时仅审匹配 `bashMutatingPatterns` 的 bash；列入 `bash` 则审全部 bash；`bashMutatingPatterns: []` 且不列 `bash` 即关闭 bash 审查 |
 | `judge.bashMutatingPatterns` | `rm\s`、`git\s+(push\|reset\|checkout\|commit\|clean)`、`>\s*[^&\s]`、`mv\s`、`sed\s+-i`、`npm\s+publish`、`curl\|wget … \| sh`、`chmod\s`、`chown\s`、`kill\s` | 正则字符串列表；`>` 不匹配 `2>&1`（F8） |
 | `judge.contextLines` | 30 | edit 目标前后各取的行数 |
 | `judge.maxFieldBytes` / `maxTotalBytes` | 8192 / 24576 | |

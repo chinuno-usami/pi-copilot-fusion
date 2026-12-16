@@ -25,6 +25,7 @@ import { countConsecutiveFailures } from "../router/classifier.ts";
 import {
 	FUSION_CRITIQUE_CUSTOM_TYPE,
 	FUSION_CRITIQUE_PREFIX,
+	FUSION_REJECTED_PREFIX,
 	findEscalateEntry,
 	lastRealUserText,
 	messageText,
@@ -44,6 +45,7 @@ import {
 	protectedFilePlaceholder,
 	redactSecrets,
 	fitSections,
+	truncateUtf8,
 	wrapUntrusted,
 } from "../sidecar/security.ts";
 
@@ -96,13 +98,8 @@ function truncateChars(text: string, max: number): string {
 }
 
 function truncateBytes(text: string, maxBytes: number): string {
-	const encoded = Buffer.from(text, "utf8");
-	if (encoded.byteLength <= maxBytes) return text;
-	let end = Math.min(text.length, maxBytes);
-	while (end > 0 && Buffer.from(text.slice(0, end), "utf8").byteLength > maxBytes - 14) {
-		end -= 1;
-	}
-	return `${text.slice(0, end)}\n…[truncated]`;
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	return `${truncateUtf8(text, Math.max(0, maxBytes - 14))}\n…[truncated]`;
 }
 
 function extractAssistantText(message: AssistantMessage): string {
@@ -180,7 +177,7 @@ function turnSliceStart(branch: readonly SessionEntry[], turnKey?: string): numb
 		const message = entry.message;
 		if (message.role !== "user") continue;
 		const text = messageText(message as Message);
-		if (text.startsWith(FUSION_CRITIQUE_PREFIX) || text.startsWith("[fusion:rejected]")) continue;
+		if (text.startsWith(FUSION_CRITIQUE_PREFIX) || text.startsWith(FUSION_REJECTED_PREFIX)) continue;
 		start = i;
 		break;
 	}
@@ -550,6 +547,8 @@ function branchMessages(ctx: ExtensionContext): { branch: SessionEntry[]; messag
  * Auto Critique on agent_before_settle when pattern=critique and edits succeeded.
  */
 export function createCritiqueHandlers(host: CritiqueHost) {
+	// Degrade warnings are shown once per session+reason, not on every settle.
+	const warned = new Set<string>();
 	async function onBeforeSettle(
 		event: AgentBeforeSettleEvent,
 		ctx: ExtensionContext,
@@ -629,7 +628,12 @@ export function createCritiqueHandlers(host: CritiqueHost) {
 
 		if (!result.ok) {
 			if (result.degradeToSingle && ctx.hasUI) {
-				ctx.ui.notify(`Fusion critique skipped: ${result.reason}`, "warning");
+				const sessionId = (ctx.sessionManager as { getSessionId?: () => string } | undefined)?.getSessionId?.() ?? "";
+				const warnKey = `${sessionId}\u0000${result.reason}`;
+				if (!warned.has(warnKey)) {
+					warned.add(warnKey);
+					ctx.ui.notify(`Fusion critique skipped: ${result.reason} (shown once per session)`, "warning");
+				}
 			}
 			return;
 		}
