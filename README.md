@@ -91,7 +91,7 @@ npm test        # vitest run
 
 - **Single**：粘性 root，无 sidecar 裁判。
 - **Cascade**：drafter 起草 → tool_call Judge → 拒绝则 turn_end 隐藏草稿并 escalate 到 `root_heavy`；轮内验证类 bash 累计失败达阈值时，同一 `turn_end` 只写 `fusion-escalate` 记录触发升级（不隐藏消息）。
-- **Critique**：异构 critic；经 `agent_before_settle` 以 `custom_message`（`fusion-critique`）单次注入；**不用** context 钩子，避免污染主会话 Prompt Cache。非 critique pattern 时也可按档位 `autoCritique`（intent 命中或连续失败）自动触发；仅注入严重度达标或带 `file:line` 的问题，并标注来源 critic 模型。
+- **Critique**：异构 critic；经 `agent_before_settle` 以 `custom_message`（`fusion-critique`）单次注入；**不用** context 钩子，避免污染主会话 Prompt Cache。非 critique pattern 时也可按档位 `autoCritique`（intent 命中或连续失败）自动触发；仅注入严重度达标或带 `file:line` 的问题，并标注来源 critic 模型。compaction 时这些反馈不进入摘要（`session_before_compact` 原地剔除，保留区不动）。
 
 物理路由只经 `registerVirtualModel.route()+state`；阶段状态只由 `route()` 写入，其他钩子从 branch 读 `pi.virtual-model-state`。
 

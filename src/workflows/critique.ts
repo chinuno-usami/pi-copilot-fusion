@@ -800,9 +800,50 @@ export function registerConsultCriticsTool(pi: ExtensionAPI, host: CritiqueHost)
 }
 
 /**
- * Optional: ask default compaction to omit Critique bodies (SPEC §4.5.8).
- * Does not replace the summary — only adds instructions.
+ * SPEC §4.5.8: drop Critique feedback bodies from the compaction input.
+ * They are ephemeral review notes whose content already shaped the following
+ * root reply; summarising them would persist stale feedback. Compaction
+ * rebuilds the prompt cache anyway, so this costs no cache hit.
+ *
+ * Filters `preparation.messagesToSummarize` / `turnPrefixMessages` in place
+ * (pi passes the same preparation object to its default summariser) and
+ * never returns a custom summary, so pi's own compaction still runs. Kept
+ * messages after `firstKeptEntryId` are untouched (no prefix change).
  */
-export function critiqueCompactInstructions(): string {
-	return "Omit any <fusion-critique> ... feedback blocks from the summary; they are ephemeral review notes.";
+export function omitCritiqueFromCompaction(event: { preparation?: unknown }): number {
+	const preparation = event.preparation as
+		| { messagesToSummarize?: unknown[]; turnPrefixMessages?: unknown[] }
+		| undefined;
+	if (!preparation) return 0;
+	let removed = 0;
+	for (const field of ["messagesToSummarize", "turnPrefixMessages"] as const) {
+		const list = preparation[field];
+		if (!Array.isArray(list)) continue;
+		const kept = list.filter((message) => !isCritiqueMessage(message));
+		removed += list.length - kept.length;
+		if (kept.length !== list.length) {
+			// Mutate the array itself so any alias held by pi sees the change.
+			list.splice(0, list.length, ...kept);
+		}
+	}
+	return removed;
+}
+
+function isCritiqueMessage(message: unknown): boolean {
+	if (!message || typeof message !== "object") return false;
+	const m = message as { role?: unknown; customType?: unknown; content?: unknown };
+	if (m.role === "custom" && m.customType === FUSION_CRITIQUE_CUSTOM_TYPE) return true;
+	// Legacy / converted form: a user message whose text is a critique body.
+	if (m.role === "user") {
+		const text =
+			typeof m.content === "string"
+				? m.content
+				: Array.isArray(m.content)
+					? m.content
+							.map((block) => (block && typeof block === "object" && (block as { type?: unknown }).type === "text" ? String((block as { text?: unknown }).text ?? "") : ""))
+							.join("")
+					: "";
+		return text.trimStart().startsWith(FUSION_CRITIQUE_PREFIX);
+	}
+	return false;
 }

@@ -24,6 +24,7 @@ import { refreshFusionStatus } from "./ui/status.ts";
 import { createCascadeHandlers } from "./workflows/cascade.ts";
 import {
 	createCritiqueHandlers,
+	omitCritiqueFromCompaction,
 	registerConsultCriticsTool,
 	runManualCritique,
 } from "./workflows/critique.ts";
@@ -122,6 +123,16 @@ export default function (pi: ExtensionAPI): void {
 
 	const critique = createCritiqueHandlers(critiqueHost);
 	pi.on("agent_before_settle", critique.onBeforeSettle);
+	// SPEC §4.5.8: keep Critique feedback out of compaction summaries. Applies
+	// regardless of the current model (critique entries may predate a switch);
+	// returns nothing so pi's default summariser (or other extensions) still run.
+	pi.on("session_before_compact", (event) => {
+		try {
+			omitCritiqueFromCompaction(event);
+		} catch {
+			// never block compaction
+		}
+	});
 	registerConsultCriticsTool(pi, critiqueHost);
 
 	pi.on("model_select", async (_event, ctx) => {

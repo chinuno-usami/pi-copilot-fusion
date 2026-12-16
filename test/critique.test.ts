@@ -618,3 +618,71 @@ describe("agent_before_settle auto critique", () => {
 		expect(result).toBeUndefined();
 	});
 });
+
+describe("SPEC §4.5.8 compaction omits Critique bodies", () => {
+	it("filters fusion-critique custom messages from the summarised input only", async () => {
+		const { convertToLlm, serializeConversation } = await import("@earendil-works/pi-coding-agent");
+		const { omitCritiqueFromCompaction } = await import("../src/workflows/critique.ts");
+		const critique = {
+			role: "custom",
+			customType: "fusion-critique",
+			content: "<fusion-critique>\n- [high] stale critiquemarker src/a.ts:1\n</fusion-critique>",
+			display: false,
+			timestamp: 1,
+		};
+		const other = { role: "custom", customType: "other-ext", content: "keepme", display: false, timestamp: 2 };
+		const user = { role: "user", content: "do the thing", timestamp: 0 };
+		const legacy = { role: "user", content: "<fusion-critique>legacymarker</fusion-critique>", timestamp: 3 };
+		const toSummarize = [user, critique, other];
+		const prefix = [legacy, user];
+		const preparation = {
+			firstKeptEntryId: "k1",
+			messagesToSummarize: toSummarize,
+			turnPrefixMessages: prefix,
+			isSplitTurn: true,
+			tokensBefore: 100,
+			fileOps: {},
+			settings: {},
+		};
+		expect(serializeConversation(convertToLlm(toSummarize as never))).toContain("critiquemarker");
+
+		const removed = omitCritiqueFromCompaction({ preparation });
+		expect(removed).toBe(2);
+		// Same array objects (pi may hold aliases), filtered in place.
+		expect(preparation.messagesToSummarize).toBe(toSummarize);
+		expect(toSummarize).toEqual([user, other]);
+		expect(prefix).toEqual([user]);
+		const text = serializeConversation(convertToLlm(preparation.messagesToSummarize as never));
+		expect(text).not.toContain("critiquemarker");
+		expect(text).toContain("keepme");
+		expect(text).toContain("do the thing");
+		// Idempotent / tolerant of missing fields.
+		expect(omitCritiqueFromCompaction({ preparation })).toBe(0);
+		expect(omitCritiqueFromCompaction({})).toBe(0);
+	});
+
+	it("extension registers a non-blocking session_before_compact handler", async () => {
+		const handlers = new Map<string, (...args: unknown[]) => unknown>();
+		const pi = new Proxy(
+			{},
+			{
+				get: (_t, key) =>
+					key === "on"
+						? (name: string, fn: (...args: unknown[]) => unknown) => handlers.set(name, fn)
+						: () => undefined,
+			},
+		);
+		const mod = await import("../src/index.ts");
+		try {
+			(mod.default as (p: unknown) => void)(pi);
+		} catch {
+			// registration side effects beyond `on` are not under test
+		}
+		const handler = handlers.get("session_before_compact");
+		expect(handler).toBeTypeOf("function");
+		const messages = [{ role: "custom", customType: "fusion-critique", content: "x", display: false, timestamp: 1 }];
+		const result = await handler!({ type: "session_before_compact", preparation: { messagesToSummarize: messages, turnPrefixMessages: [] } }, {});
+		expect(result).toBeUndefined();
+		expect(messages).toHaveLength(0);
+	});
+});

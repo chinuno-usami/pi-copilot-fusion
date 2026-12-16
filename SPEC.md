@@ -249,7 +249,7 @@ type FusionState = {
 5. **注入格式**：`custom_message`，`customType: "fusion-critique"`，`display: false`，正文以 `<fusion-critique>` 开头。下一次 `route()` 看到该标记 → `phase="revise"`，保持同一 root。
 6. **每个 user 轮至多自动注入一次**：守卫 = branch 上本轮是否已有 `fusion-critique` entry（不用内存标志）。修订轮结束后不再触发，防止无限循环。手动触发不受此限，但仍每次命令只注入一次。
 7. **禁止**用 `context` 钩子注入：它是每次请求的临时投影，不持久化，且会使缓存前缀不稳定。
-8. 不要在会话中途用 `context_edit` 删除已持久化的 Critique 消息（改变前缀 → cache miss）。可选：在 `session_before_compact` 的自定义摘要中省略它们（compaction 本就重建缓存，无额外代价）。
+8. 不要在会话中途用 `context_edit` 删除已持久化的 Critique 消息（改变前缀 → cache miss）。`session_before_compact` 中从 `preparation.messagesToSummarize` / `turnPrefixMessages` 原地剔除 `fusion-critique` 消息（compaction 本就重建缓存，无额外代价）；不返回自定义摘要，pi 默认摘要器照常运行；保留区（`firstKeptEntryId` 之后）不动。
 
 ### 4.6 缓存 / 成本守卫
 
@@ -452,7 +452,7 @@ type FusionState = {
 - 三种触发：自动（`agent_before_settle`）、`/fusion critique`、`fusion_consult_critics` 工具
 - 伪 diff 输入；Critic 仅来自配置、排除与 root 同模型家族（见 4.5）
 - 每轮至多自动注入一次（以 branch 上的 `fusion-critique` entry 为守卫）；`<fusion-critique>` 标记不打乱本轮边界
-- 可选 compaction 摘要中省略 Critique
+- compaction 摘要中省略 Critique（§4.5.8，已实现）
 - Critic 失败时回退到 single
 
 ### M5 — 遥测 / 文档打磨
